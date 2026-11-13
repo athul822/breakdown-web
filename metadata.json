@@ -1,0 +1,6 @@
+{
+  "name": "Paint Breakdown Studio",
+  "description": "An interactive studio for artists to break down reference images into painting layers, color values, outline contours, and receive AI-powered mixing suggestions and painting coaching.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#020617" />
+    </linearGradient>
+    <linearGradient id="grad1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f59e0b" />
+      <stop offset="100%" stop-color="#d97706" />
+    </linearGradient>
+    <linearGradient id="grad2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3b82f6" />
+      <stop offset="100%" stop-color="#1d4ed8" />
+    </linearGradient>
+    <linearGradient id="grad3" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10b981" />
+      <stop offset="100%" stop-color="#047857" />
+    </linearGradient>
+  </defs>
+  <!-- Background -->
+  <rect width="512" height="512" rx="128" fill="url(#bg)" />
+  <!-- Outer glowing concentric border -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="none" stroke="#f59e0b" stroke-width="4" stroke-opacity="0.15" />
+  
+  <!-- Sleek deconstructed paint layers (Rotated overlapping rounded rectangles) -->
+  <g transform="translate(256, 256)">
+    <!-- Layer 1 (Blue) -->
+    <rect x="-110" y="-110" width="220" height="220" rx="48" fill="url(#grad2)" opacity="0.7" transform="rotate(-15)" />
+    <!-- Layer 2 (Green) -->
+    <rect x="-100" y="-100" width="200" height="200" rx="42" fill="url(#grad3)" opacity="0.8" transform="rotate(10)" />
+    <!-- Layer 3 (Amber/Gold top layer) -->
+    <rect x="-90" y="-90" width="180" height="180" rx="36" fill="url(#grad1)" transform="rotate(35)" />
+    
+    <!-- Deconstruction lines / grids inside the logo representing painting deconstruction -->
+    <circle cx="0" cy="0" r="50" fill="none" stroke="#ffffff" stroke-width="3" stroke-dasharray="8 6" opacity="0.4" />
+    <circle cx="0" cy="0" r="16" fill="#ffffff" />
+  </g>
+</svg>
