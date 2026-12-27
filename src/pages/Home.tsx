@@ -23,6 +23,7 @@ import {
   deleteLocalArBoardSafe,
   isValidArBoardRecord,
   readLocalArBoards,
+  saveExistingLocalArBoardSafe,
   saveMigratedLocalArBoardAtomic,
 } from '../ar/allocation';
 
@@ -403,35 +404,29 @@ export default function Home() {
     return saved;
   };
 
-  // Save/update an existing reusable physical AR registration board (local or Firestore)
+  // Update descriptive metadata of an existing reusable physical AR board.
+  // Rejects unknown boards (cannot bypass atomic allocation) and rejects any change
+  // to marker IDs, dictionary, coordinates, or physical dimensions.
   const handleSaveArBoard = async (board: ArRegistrationBoard) => {
     if (!isValidArBoardRecord(board)) {
       throw new Error('Cannot save invalid AR registration board data.');
     }
 
+    let saved: ArRegistrationBoard;
     if (user) {
-      await saveArBoardToFirestore(user.uid, board);
+      saved = await saveArBoardToFirestore(user.uid, board);
     } else {
-      const nextBoards = (() => {
-        const idx = arBoards.findIndex((b) => b.boardId === board.boardId);
-        if (idx >= 0) {
-          const next = [...arBoards];
-          next[idx] = board;
-          return next;
-        }
-        return [board, ...arBoards];
-      })();
-      localStorage.setItem('paint_breakdown_ar_boards', JSON.stringify(nextBoards));
+      saved = await saveExistingLocalArBoardSafe(board, localStorage);
     }
 
     setArBoards((prev) => {
-      const idx = prev.findIndex((b) => b.boardId === board.boardId);
+      const idx = prev.findIndex((b) => b.boardId === saved.boardId);
       if (idx >= 0) {
         const next = [...prev];
-        next[idx] = board;
+        next[idx] = saved;
         return next;
       }
-      return [board, ...prev];
+      return [saved, ...prev];
     });
   };
 

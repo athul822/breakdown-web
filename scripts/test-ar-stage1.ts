@@ -17,6 +17,8 @@ import {
   LOCAL_AR_META_KEY,
   PAPER_SIZE_PRESETS,
   allocateUniqueMarkerIds,
+  applyBoardMetadataUpdate,
+  assertBoardIdentityImmutable,
   canFitIntegratedOnA4,
   computeBoardBounds,
   computeBoardGapMm,
@@ -28,6 +30,7 @@ import {
   createRegistrationBoard,
   createRegistrationConfig,
   deleteLocalArBoardSafe,
+  extractProjectReferencedBoardIds,
   findProjectsReferencingBoard,
   generateBoardPdfDocument,
   generateMarkerMatrix,
@@ -35,16 +38,20 @@ import {
   generateRegistrationPdfDocument,
   isValidArBoardRecord,
   migrateLegacyRegistrationToBoardAndCalibration,
+  normalizeUsedBoardIds,
   readLocalArBoards,
   readLocalArMeta,
   reserveNextBoardAndLedger,
+  saveExistingLocalArBoardSafe,
   saveMigratedLocalArBoardAtomic,
+  updateLocalArBoardMetadata,
   validateBoard,
   validateMarkerIds,
   validateProjectCalibration,
   validateRegistrationConfig,
+  withLocalAllocationLock,
 } from '../src/ar';
-import type { ArDictionaryLedger } from '../src/ar/allocation';
+import type { ArDictionaryLedger, IndexedDbLeaseRecord } from '../src/ar/allocation';
 import type { ArRegistrationBoard } from '../src/ar/types';
 
 const require = createRequire(import.meta.url);
@@ -755,7 +762,7 @@ async function testAsync(name: string, fn: () => Promise<void>) {
 
 async function runStage12Tests() {
   await testAsync(
-    'Concurrent board allocations under optimistic-concurrency transactions produce zero duplicate marker or board IDs',
+    '[SIMULATED] Concurrent board allocations under optimistic-concurrency transactions produce zero duplicate marker or board IDs',
     async () => {
       // Simulate Firestore optimistic concurrency on arMeta/{dictionary} + arBoards/{boardId}
       let version = 0;
@@ -814,16 +821,18 @@ async function runStage12Tests() {
   );
 
   await testAsync(
-    'createLocalArBoardAtomic rolls back ledger cleanly and throws when board list write fails',
+    '[UNIT] createLocalArBoardAtomic rolls back ledger cleanly and throws when board list write fails',
     async () => {
       const failingStorage = createMemoryStorage({ failOnKey: LOCAL_AR_BOARDS_KEY });
+      const lockOpts = { webLocks: null, indexedDB: createSimulatedIdbFactory() };
 
       await assert.rejects(
         () =>
           createLocalArBoardAtomic(
             { name: 'Should Fail Board', dictionary: 'ARUCO_MIP_36h12', paperPresetId: 'A4' },
             [],
-            failingStorage
+            failingStorage,
+            lockOpts
           ),
         /Simulated QuotaExceededError/
       );
@@ -833,7 +842,7 @@ async function runStage12Tests() {
     }
   );
 
-  test('reserveNextBoardAndLedger handles dictionary capacity exhaustion without mutating ledger', () => {
+  test('[UNIT] reserveNextBoardAndLedger handles dictionary capacity exhaustion without mutating ledger', () => {
     const ledger: ArDictionaryLedger = {
       dictionary: 'ARUCO_MIP_36h12',
       usedMarkerIds: Array.from({ length: 248 }, (_, i) => i),
@@ -853,18 +862,21 @@ async function runStage12Tests() {
   });
 
   await testAsync(
-    'deleteLocalArBoardSafe blocks deletion of referenced boards (calibration & legacy) and keeps deleted IDs reserved',
+    '[UNIT] deleteLocalArBoardSafe blocks deletion of referenced boards (calibration & legacy) and keeps deleted IDs reserved',
     async () => {
       const storage = createMemoryStorage();
+      const lockOpts = { webLocks: null, indexedDB: createSimulatedIdbFactory() };
       const boardA = await createLocalArBoardAtomic(
         { name: 'Board A', dictionary: 'ARUCO_MIP_36h12', paperPresetId: 'A4' },
         [],
-        storage
+        storage,
+        lockOpts
       );
       const boardB = await createLocalArBoardAtomic(
         { name: 'Board B', dictionary: 'ARUCO_MIP_36h12', paperPresetId: 'A4' },
         [],
-        storage
+        storage,
+        lockOpts
       );
 
       const projects = [
@@ -888,7 +900,7 @@ async function runStage12Tests() {
 
       // Deleting referenced board A must throw and name dependent projects
       await assert.rejects(
-        () => deleteLocalArBoardSafe(boardA.boardId, projects, storage),
+        () => deleteLocalArBoardSafe(boardA.boardId, projects, storage, lockOpts),
         (err: any) =>
           err instanceof Error &&
           err.message.includes('Portrait Study') &&
@@ -898,7 +910,7 @@ async function runStage12Tests() {
 
       // Deleting unreferenced board B succeeds
       const deletedMarkerIds = new Set(boardB.markers.map((m) => m.id));
-      await deleteLocalArBoardSafe(boardB.boardId, projects, storage);
+      await deleteLocalArBoardSafe(boardB.boardId, projects, storage, lockOpts);
       const afterDeleteBoards = readLocalArBoards(storage);
       assert.equal(afterDeleteBoards.length, 1);
       assert.equal(afterDeleteBoards[0].boardId, boardA.boardId);
@@ -916,7 +928,8 @@ async function runStage12Tests() {
       const boardC = await createLocalArBoardAtomic(
         { name: 'Board C', dictionary: 'ARUCO_MIP_36h12', paperPresetId: 'A4' },
         [],
-        storage
+        storage,
+        lockOpts
       );
       assert.notEqual(boardC.boardId, boardB.boardId);
       for (const m of boardC.markers) {
@@ -930,9 +943,10 @@ async function runStage12Tests() {
   );
 
   await testAsync(
-    'Data integrity guards reject malformed records, survive corrupted localStorage, and preserve existing boards on legacy import',
+    '[UNIT] Data integrity guards reject malformed records, survive corrupted localStorage, and preserve existing boards on legacy import',
     async () => {
       const storage = createMemoryStorage();
+      const lockOpts = { webLocks: null, indexedDB: createSimulatedIdbFactory() };
       const validBoard = createRegistrationBoard({
         name: 'Valid Board',
         boardId: 'PB-AR-INTG-0001',
@@ -968,7 +982,7 @@ async function runStage12Tests() {
         ...validBoard,
         name: 'Should Not Overwrite',
       };
-      const returned = await saveMigratedLocalArBoardAtomic(conflictingCopy, storage);
+      const returned = await saveMigratedLocalArBoardAtomic(conflictingCopy, storage, lockOpts);
       assert.equal(returned.name, 'Valid Board');
 
       // Importing a brand-new legacy board saves it AND reserves its marker IDs in the ledger
@@ -979,7 +993,7 @@ async function runStage12Tests() {
         createdAt: '2026-04-01T00:00:00.000Z',
       });
       const { board: migrated } = migrateLegacyRegistrationToBoardAndCalibration(legacy, 'Legacy A4');
-      await saveMigratedLocalArBoardAtomic(migrated, storage);
+      await saveMigratedLocalArBoardAtomic(migrated, storage, lockOpts);
       const meta = readLocalArMeta(storage)['ARUCO_4X4_250'];
       assert.ok(meta);
       assert.ok(meta.usedBoardIds.includes(migrated.boardId));
@@ -1155,7 +1169,479 @@ async function runStage12Tests() {
     }
   });
 
+  // -------------------------------------------------------------------------
+  // Stage 1.2.1 — Local Lock Fallback, Board Identity Immutability, & 2-Phase Reference Safety
+  // -------------------------------------------------------------------------
+
+  await testAsync(
+    '[UNIT] withLocalAllocationLock fails explicitly when neither Web Locks nor IndexedDB is available',
+    async () => {
+      let ran = false;
+      await assert.rejects(
+        () =>
+          withLocalAllocationLock(
+            () => {
+              ran = true;
+            },
+            { webLocks: null, indexedDB: null }
+          ),
+        /neither Web Locks API nor IndexedDB/
+      );
+      assert.equal(ran, false, 'Callback must never run unlocked when no safe lock backend exists');
+    }
+  );
+
+  await testAsync(
+    '[SIMULATED] IndexedDB fallback lock strictly serializes concurrent allocations across two separate browser contexts without Web Locks',
+    async () => {
+      // One shared backing store simulating the browser origin's IndexedDB across Tab A & Tab B
+      const sharedStore = new Map<string, IndexedDbLeaseRecord>();
+      const tabAIdb = createSimulatedIdbFactory(sharedStore);
+      const tabBIdb = createSimulatedIdbFactory(sharedStore);
+      const sharedLocalStorage = createMemoryStorage();
+
+      let activeInCritical = 0;
+      let maxConcurrent = 0;
+
+      const allocateFromTab = async (tabIdb: IDBFactory, label: string) => {
+        return createLocalArBoardAtomic(
+          { name: label, dictionary: 'ARUCO_MIP_36h12', paperPresetId: 'A4' },
+          [],
+          sharedLocalStorage,
+          { webLocks: null, indexedDB: tabIdb, leaseTtlMs: 2000, timeoutMs: 4000 }
+        );
+      };
+
+      // Also verify mutual exclusion directly under interleaved async critical sections
+      const lockCheckPromises = Array.from({ length: 6 }, (_, i) =>
+        withLocalAllocationLock(
+          async () => {
+            activeInCritical++;
+            maxConcurrent = Math.max(maxConcurrent, activeInCritical);
+            await new Promise((r) => setTimeout(r, 10));
+            activeInCritical--;
+            return i;
+          },
+          { webLocks: null, indexedDB: i % 2 === 0 ? tabAIdb : tabBIdb, timeoutMs: 4000 }
+        )
+      );
+      await Promise.all(lockCheckPromises);
+      assert.equal(maxConcurrent, 1, 'IndexedDB fallback allowed overlapping critical sections!');
+
+      // Run 12 concurrent allocations alternating across simulated Tab A and Tab B
+      const boards = await Promise.all(
+        Array.from({ length: 12 }, (_, i) =>
+          allocateFromTab(i % 2 === 0 ? tabAIdb : tabBIdb, `Tab ${i % 2 === 0 ? 'A' : 'B'} Board ${i}`)
+        )
+      );
+
+      assert.equal(boards.length, 12);
+      const allMarkerIds = boards.flatMap((b) => b.markers.map((m) => m.id));
+      assert.equal(new Set(allMarkerIds).size, 48, 'Duplicate marker IDs under IndexedDB fallback!');
+      assert.equal(new Set(boards.map((b) => b.boardId)).size, 12, 'Duplicate board IDs under IndexedDB fallback!');
+      assert.equal(sharedStore.size, 0, 'IndexedDB lease must be released cleanly after all operations');
+    }
+  );
+
+  await testAsync(
+    '[SIMULATED] IndexedDB fallback lock safely reclaims an expired stale lease left by a crashed tab',
+    async () => {
+      const sharedStore = new Map<string, IndexedDbLeaseRecord>();
+      sharedStore.set('paint-breakdown-ar-board-alloc', {
+        id: 'paint-breakdown-ar-board-alloc',
+        owner: 'crashed-tab-owner',
+        expiresAt: Date.now() - 500, // already expired
+      });
+
+      const idb = createSimulatedIdbFactory(sharedStore);
+      const result = await withLocalAllocationLock(
+        () => 'reclaimed-ok',
+        { webLocks: null, indexedDB: idb, leaseTtlMs: 2000, timeoutMs: 1000 }
+      );
+      assert.equal(result, 'reclaimed-ok');
+      assert.equal(sharedStore.size, 0);
+    }
+  );
+
+  await testAsync(
+    '[UNIT] Board identity immutability protects marker IDs, dictionary, dimensions, and blocks bypassing allocation',
+    async () => {
+      const storage = createMemoryStorage();
+      const lockOpts = { webLocks: null, indexedDB: createSimulatedIdbFactory() };
+      const created = await createLocalArBoardAtomic(
+        { name: 'Master Board', dictionary: 'ARUCO_MIP_36h12', paperPresetId: 'A4' },
+        [],
+        storage,
+        lockOpts
+      );
+
+      // Renaming via metadata update succeeds and keeps ALL physical identity fields identical
+      const renamed = await updateLocalArBoardMetadata(
+        created.boardId,
+        { name: 'Studio Easel Frame v1', updatedAt: '2026-12-27T05:00:00.000Z' },
+        storage,
+        lockOpts
+      );
+      assert.equal(renamed.name, 'Studio Easel Frame v1');
+      assertBoardIdentityImmutable(created, renamed);
+      assert.deepEqual(renamed.markers, created.markers);
+      assert.equal(renamed.dictionary, created.dictionary);
+      assert.deepEqual(renamed.boardBoundsMm, created.boardBoundsMm);
+
+      // Empty name rejected
+      await assert.rejects(
+        () => updateLocalArBoardMetadata(created.boardId, { name: '   ' }, storage, lockOpts),
+        /empty/
+      );
+
+      // Changing marker IDs via saveExistingLocalArBoardSafe throws
+      const mutatedMarker = {
+        ...renamed,
+        markers: [
+          { ...renamed.markers[0], id: renamed.markers[0].id + 10 },
+          renamed.markers[1],
+          renamed.markers[2],
+          renamed.markers[3],
+        ] as ArRegistrationBoard['markers'],
+      };
+      assert.throws(() => assertBoardIdentityImmutable(renamed, mutatedMarker));
+      await assert.rejects(
+        () => saveExistingLocalArBoardSafe(mutatedMarker, storage, lockOpts),
+        /marker IDs|marker positions/
+      );
+
+      // Changing dictionary or dimensions throws
+      const mutatedDims = { ...renamed, markerOuterSizeMm: 40 };
+      assert.throws(() => assertBoardIdentityImmutable(renamed, mutatedDims), /dimensions/);
+
+      const mutatedDict = { ...renamed, dictionary: 'ARUCO_4X4_250' as const };
+      assert.throws(() => assertBoardIdentityImmutable(renamed, mutatedDict), /dictionary/);
+
+      // Saving an unknown board ID cannot bypass atomic allocation
+      const rogueBoard = createRegistrationBoard({
+        name: 'Bypass Attempt',
+        boardId: 'PB-AR-ROGUE-9999',
+        dictionary: 'ARUCO_MIP_36h12',
+        paperPresetId: 'A4',
+      });
+      await assert.rejects(
+        () => saveExistingLocalArBoardSafe(rogueBoard, storage, lockOpts),
+        /does not exist/
+      );
+      assert.equal(readLocalArBoards(storage).length, 1);
+
+      // applyBoardMetadataUpdate leaves original untouched
+      const preview = applyBoardMetadataUpdate(created, { name: 'Preview Rename' });
+      assert.equal(created.name, 'Master Board');
+      assert.equal(preview.name, 'Preview Rename');
+      assertBoardIdentityImmutable(created, preview);
+    }
+  );
+
+  await testAsync(
+    '[SIMULATED] 2-phase cloud deletion & project-reference protocol handles all 5 race scenarios cleanly',
+    async () => {
+      // Faithful in-memory simulation of the Firestore 2-phase protocol in src/lib/firebase.ts
+      // NOTE: This is a SIMULATED transaction test, NOT a real Firestore Emulator integration test.
+      type SimBoardDoc = ArRegistrationBoard & {
+        lifecycleState: 'active' | 'deleting';
+        referencedByProjectIds: string[];
+        deletingStartedAt?: string;
+      };
+      type SimProjectDoc = {
+        id: string;
+        name: string;
+        arCalibration?: { boardId: string } | null;
+        arRegistration?: { boardId: string } | null;
+      };
+
+      const boards = new Map<string, SimBoardDoc>();
+      const projects = new Map<string, SimProjectDoc>();
+      const ledger = new Set<number>();
+      let version = 0;
+
+      const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
+
+      // Simulated serializable transaction helper
+      const runSimTx = async <T>(fn: () => Promise<T> | T): Promise<T> => {
+        for (let attempt = 0; attempt < 20; attempt++) {
+          const startVer = version;
+          const result = await fn();
+          if (startVer === version) {
+            version++;
+            return result;
+          }
+        }
+        throw new Error('Transaction retry limit exceeded');
+      };
+
+      const simSaveProject = async (proj: SimProjectDoc) => {
+        return runSimTx(() => {
+          const prev = projects.get(proj.id);
+          const prevIds = prev ? extractProjectReferencedBoardIds(prev) : [];
+          const nextIds = extractProjectReferencedBoardIds(proj);
+          const prevCalId = prev?.arCalibration?.boardId ?? null;
+          const nextCalId = proj.arCalibration?.boardId ?? null;
+
+          for (const bid of nextIds) {
+            const b = boards.get(bid);
+            if (b && b.lifecycleState === 'deleting') {
+              throw new Error(`Board ${bid} is currently being deleted`);
+            }
+            if (!b && nextCalId === bid && prevCalId !== bid) {
+              throw new Error(`Board ${bid} does not exist`);
+            }
+          }
+
+          for (const bid of nextIds) {
+            const b = boards.get(bid);
+            if (b) {
+              b.referencedByProjectIds = normalizeUsedBoardIds([...b.referencedByProjectIds, proj.id]);
+              b.lifecycleState = 'active';
+            }
+          }
+          for (const bid of prevIds) {
+            if (!nextIds.includes(bid)) {
+              const b = boards.get(bid);
+              if (b) {
+                b.referencedByProjectIds = b.referencedByProjectIds.filter((id) => id !== proj.id);
+              }
+            }
+          }
+          projects.set(proj.id, clone(proj));
+        });
+      };
+
+      const simDeleteProject = async (projectId: string) => {
+        return runSimTx(() => {
+          const prev = projects.get(projectId);
+          if (!prev) return;
+          for (const bid of extractProjectReferencedBoardIds(prev)) {
+            const b = boards.get(bid);
+            if (b) {
+              b.referencedByProjectIds = b.referencedByProjectIds.filter((id) => id !== projectId);
+            }
+          }
+          projects.delete(projectId);
+        });
+      };
+
+      const simDeleteBoard = async (boardId: string, onAfterPhase1?: () => Promise<void>) => {
+        // Phase 1: Claim 'deleting' if no recorded refs
+        const claimed = await runSimTx(() => {
+          const b = boards.get(boardId);
+          if (!b) throw new Error(`Board ${boardId} not found`);
+          if (b.referencedByProjectIds.length > 0) return false;
+          b.lifecycleState = 'deleting';
+          b.deletingStartedAt = new Date().toISOString();
+          return true;
+        });
+
+        if (!claimed) {
+          const liveRefs = findProjectsReferencingBoard(boardId, Array.from(projects.values()));
+          if (liveRefs.length > 0) {
+            throw new Error(
+              `Blocked deletion: ${liveRefs.map((r) => r.projectName).join(', ')}`
+            );
+          }
+          await runSimTx(() => {
+            const b = boards.get(boardId);
+            if (!b) throw new Error(`Board ${boardId} not found`);
+            b.referencedByProjectIds = [];
+            b.lifecycleState = 'deleting';
+          });
+        }
+
+        // Hook simulating a concurrent tab attempting to attach a project mid-deletion
+        if (onAfterPhase1) {
+          await onAfterPhase1();
+        }
+
+        // Phase 2: Full scan for legacy / pre-ledger references
+        const refs = findProjectsReferencingBoard(boardId, Array.from(projects.values()));
+        if (refs.length > 0) {
+          await runSimTx(() => {
+            const b = boards.get(boardId);
+            if (!b) return;
+            b.lifecycleState = 'active';
+            delete b.deletingStartedAt;
+            b.referencedByProjectIds = normalizeUsedBoardIds([
+              ...b.referencedByProjectIds,
+              ...refs.map((r) => r.projectId),
+            ]);
+          });
+          throw new Error(
+            `Blocked deletion (Phase 2): ${refs.map((r) => r.projectName).join(', ')}`
+          );
+        }
+
+        // Phase 3: Reserve marker IDs & delete
+        await runSimTx(() => {
+          const b = boards.get(boardId);
+          if (!b) return;
+          if (b.referencedByProjectIds.length > 0) {
+            b.lifecycleState = 'active';
+            throw new Error('Concurrent reference added');
+          }
+          for (const m of b.markers) ledger.add(m.id);
+          boards.delete(boardId);
+        });
+      };
+
+      const seedBoard = (name: string, boardId: string): SimBoardDoc => {
+        const b = createRegistrationBoard({
+          name,
+          boardId,
+          dictionary: 'ARUCO_MIP_36h12',
+          paperPresetId: 'A4',
+        });
+        const doc: SimBoardDoc = { ...b, lifecycleState: 'active', referencedByProjectIds: [] };
+        boards.set(boardId, doc);
+        return doc;
+      };
+
+      // Scenario 1: Project referencing a board before deletion -> blocked
+      const b1 = seedBoard('Board 1', 'PB-SIM-0001');
+      await simSaveProject({ id: 'p1', name: 'Sunset', arCalibration: { boardId: b1.boardId } });
+      await assert.rejects(() => simDeleteBoard(b1.boardId), /Sunset/);
+      assert.equal(boards.has(b1.boardId), true);
+
+      // Scenario 2: Project attempting to reference a board DURING deletion -> save rejected, delete succeeds
+      const b2 = seedBoard('Board 2', 'PB-SIM-0002');
+      let concurrentSaveRejected = false;
+      await simDeleteBoard(b2.boardId, async () => {
+        try {
+          await simSaveProject({
+            id: 'p-race',
+            name: 'Racing Project',
+            arCalibration: { boardId: b2.boardId },
+          });
+        } catch (err: any) {
+          concurrentSaveRejected = /currently being deleted/.test(err.message);
+        }
+      });
+      assert.equal(concurrentSaveRejected, true, 'Concurrent project save during deletion must be rejected');
+      assert.equal(boards.has(b2.boardId), false);
+      assert.equal(projects.has('p-race'), false);
+      for (const m of b2.markers) assert.equal(ledger.has(m.id), true);
+
+      // Scenario 3: Removing project reference and then deleting the board -> succeeds
+      await simDeleteProject('p1');
+      assert.equal(boards.get(b1.boardId)!.referencedByProjectIds.length, 0);
+      await simDeleteBoard(b1.boardId);
+      assert.equal(boards.has(b1.boardId), false);
+      for (const m of b1.markers) assert.equal(ledger.has(m.id), true);
+
+      // Scenario 4: Legacy arRegistration reference NOT yet in referencedByProjectIds -> Phase 2 catches & rolls back
+      const b3 = seedBoard('Board 3', 'PB-SIM-0003');
+      projects.set('p-legacy', {
+        id: 'p-legacy',
+        name: 'Legacy Oil Study',
+        arRegistration: { boardId: b3.boardId },
+      });
+      assert.equal(boards.get(b3.boardId)!.referencedByProjectIds.length, 0);
+      await assert.rejects(() => simDeleteBoard(b3.boardId), /Legacy Oil Study/);
+      assert.equal(boards.get(b3.boardId)!.lifecycleState, 'active', 'Phase 2 failure must roll back to active');
+      assert.deepEqual(boards.get(b3.boardId)!.referencedByProjectIds, ['p-legacy']);
+
+      // Scenario 5: Multiple projects referencing the same board -> blocked until ALL removed
+      const b4 = seedBoard('Board 4', 'PB-SIM-0004');
+      await simSaveProject({ id: 'pm-1', name: 'Alpha', arCalibration: { boardId: b4.boardId } });
+      await simSaveProject({ id: 'pm-2', name: 'Beta', arCalibration: { boardId: b4.boardId } });
+      await assert.rejects(
+        () => simDeleteBoard(b4.boardId),
+        (err: any) => err.message.includes('Alpha') && err.message.includes('Beta')
+      );
+      await simSaveProject({ id: 'pm-1', name: 'Alpha', arCalibration: null });
+      await assert.rejects(() => simDeleteBoard(b4.boardId), /Beta/);
+      await simDeleteProject('pm-2');
+      await simDeleteBoard(b4.boardId);
+      assert.equal(boards.has(b4.boardId), false);
+    }
+  );
+
   console.log(`\nTotal passed: ${passed + asyncPassed} (${passed} sync, ${asyncPassed} async)`);
+  console.log('Categories: Unit & Geometry/PDF/Detector tests + Simulated cross-tab/transaction concurrency tests.');
+  console.log('Note: Real Firestore Emulator integration tests were NOT run (Java runtime is not installed in this environment).');
+}
+
+/**
+ * Minimal in-memory IDBFactory simulation sharing a single backing Map across
+ * simulated browser tabs/contexts to test the IndexedDB lease fallback in Node.
+ */
+function createSimulatedIdbFactory(
+  backingStore: Map<string, IndexedDbLeaseRecord> = new Map()
+): IDBFactory {
+  const cloneVal = <T>(v: T): T => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
+
+  const makeDatabase = (): IDBDatabase => {
+    const db = {
+      objectStoreNames: { contains: () => true },
+      createObjectStore: () => ({} as IDBObjectStore),
+      close: () => {},
+      transaction: () => {
+        const tx: any = {
+          error: null,
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+          aborted: false,
+          abort() {
+            tx.aborted = true;
+            queueMicrotask(() => tx.onabort?.({}));
+          },
+          objectStore: () => ({
+            get(key: string) {
+              const req: any = { result: undefined, onsuccess: null, onerror: null };
+              queueMicrotask(() => {
+                if (tx.aborted) return;
+                const val = backingStore.get(key);
+                req.result = val ? cloneVal(val) : undefined;
+                req.onsuccess?.({});
+                // Commit after all queued microtasks on this tick finish
+                queueMicrotask(() => {
+                  if (!tx.aborted && !tx._committed) {
+                    tx._committed = true;
+                    tx.oncomplete?.({});
+                  }
+                });
+              });
+              return req;
+            },
+            put(value: IndexedDbLeaseRecord) {
+              backingStore.set(value.id, cloneVal(value));
+              return {} as IDBRequest;
+            },
+            delete(key: string) {
+              backingStore.delete(key);
+              return {} as IDBRequest;
+            },
+          }),
+        };
+        return tx as IDBTransaction;
+      },
+    };
+    return db as unknown as IDBDatabase;
+  };
+
+  return {
+    open() {
+      const req: any = {
+        result: undefined,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      queueMicrotask(() => {
+        req.result = makeDatabase();
+        req.onupgradeneeded?.({});
+        req.onsuccess?.({});
+      });
+      return req;
+    },
+  } as unknown as IDBFactory;
 }
 
 runStage12Tests();

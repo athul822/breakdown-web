@@ -64,6 +64,34 @@ export interface BoardReferenceInfo {
   source: 'calibration' | 'legacy';
 }
 
+export interface ArBoardMetadataUpdate {
+  name: string;
+  updatedAt?: string;
+}
+
+export type ArBoardLifecycleState = 'active' | 'deleting';
+
+export interface IndexedDbLeaseRecord {
+  id: string;
+  owner: string;
+  expiresAt: number;
+}
+
+export interface LocalAllocationLockOptions {
+  /** Override lock name (primarily for testing). */
+  lockName?: string;
+  /** Lease TTL in ms for the IndexedDB fallback (reclaims crashed-tab locks). */
+  leaseTtlMs?: number;
+  /** Maximum time in ms to wait to acquire the IndexedDB fallback lease. */
+  timeoutMs?: number;
+  /** Override navigator.locks detection (for testing fallback paths). */
+  webLocks?: {
+    request: <R>(name: string, cb: () => Promise<R>) => Promise<R>;
+  } | null;
+  /** Override IndexedDB factory (for testing fallback paths with simulated cross-tab contexts). */
+  indexedDB?: IDBFactory | null;
+}
+
 /**
  * Pure helper: normalize and deduplicate integer marker IDs valid for a dictionary.
  */
@@ -329,19 +357,284 @@ export function isValidArBoardRecord(value: unknown): value is ArRegistrationBoa
 }
 
 /**
- * Serialized local-only allocation using Web Locks API when available (serializes
- * concurrent browser tabs sharing the same origin's localStorage).
+ * Extract all unique board IDs referenced by a single project (via `arCalibration`
+ * and/or legacy `arRegistration`). Used by both Firestore and local reference-safety protocols.
  */
-export async function withLocalAllocationLock<T>(fn: () => Promise<T> | T): Promise<T> {
-  const nav =
-    typeof globalThis !== 'undefined'
-      ? (globalThis as { navigator?: { locks?: { request: <R>(name: string, cb: () => Promise<R>) => Promise<R> } } }).navigator
-      : undefined;
-
-  if (nav?.locks?.request) {
-    return nav.locks.request('paint-breakdown-ar-board-alloc', async () => fn());
+export function extractProjectReferencedBoardIds(project: {
+  arCalibration?: { boardId?: string } | null;
+  arRegistration?: { boardId?: string } | null;
+}): string[] {
+  const ids: string[] = [];
+  if (typeof project.arCalibration?.boardId === 'string' && project.arCalibration.boardId.trim()) {
+    ids.push(project.arCalibration.boardId.trim());
   }
-  return fn();
+  if (typeof project.arRegistration?.boardId === 'string' && project.arRegistration.boardId.trim()) {
+    ids.push(project.arRegistration.boardId.trim());
+  }
+  return normalizeUsedBoardIds(ids);
+}
+
+/**
+ * Verify that an update to an existing physical board does NOT alter its physical
+ * identity (boardId, dictionary, marker IDs, coordinates, dimensions, layoutMode,
+ * quiet zones, reference surface, or creation metadata).
+ *
+ * Throws an explicit Error if any physical field differs.
+ */
+export function assertBoardIdentityImmutable(
+  existing: ArRegistrationBoard,
+  incoming: ArRegistrationBoard
+): void {
+  if (existing.boardId !== incoming.boardId) {
+    throw new Error(
+      `Cannot change boardId from "${existing.boardId}" to "${incoming.boardId}". Create a new board instead.`
+    );
+  }
+  if (existing.schemaVersion !== incoming.schemaVersion) {
+    throw new Error(`Cannot change schemaVersion for physical board "${existing.boardId}".`);
+  }
+  if (existing.dictionary !== incoming.dictionary) {
+    throw new Error(
+      `Cannot change ArUco dictionary of physical board "${existing.boardId}" (${existing.dictionary} → ${incoming.dictionary}). Create a new board instead.`
+    );
+  }
+  if (existing.layoutMode !== incoming.layoutMode) {
+    throw new Error(
+      `Cannot change layoutMode of physical board "${existing.boardId}" (${existing.layoutMode} → ${incoming.layoutMode}).`
+    );
+  }
+  if (existing.sheetVersion !== incoming.sheetVersion) {
+    throw new Error(`Cannot change sheetVersion of physical board "${existing.boardId}".`);
+  }
+  if (
+    existing.markerOuterSizeMm !== incoming.markerOuterSizeMm ||
+    existing.quietZoneMm !== incoming.quietZoneMm ||
+    existing.markerOffsetFromSurfaceMm !== incoming.markerOffsetFromSurfaceMm
+  ) {
+    throw new Error(
+      `Cannot change marker dimensions or spacing of physical board "${existing.boardId}". Create a new board instead.`
+    );
+  }
+  if (
+    JSON.stringify(existing.coordinateSystem) !== JSON.stringify(incoming.coordinateSystem) ||
+    JSON.stringify(existing.boardBoundsMm) !== JSON.stringify(incoming.boardBoundsMm) ||
+    JSON.stringify(existing.referenceSurfaceMm) !== JSON.stringify(incoming.referenceSurfaceMm) ||
+    JSON.stringify(existing.verificationDistancesMm) !==
+      JSON.stringify(incoming.verificationDistancesMm)
+  ) {
+    throw new Error(
+      `Cannot change physical geometry or coordinate system of board "${existing.boardId}". Create a new board instead.`
+    );
+  }
+  if (JSON.stringify(existing.markers) !== JSON.stringify(incoming.markers)) {
+    throw new Error(
+      `Cannot modify marker IDs or marker positions of physical board "${existing.boardId}". Create a new board instead.`
+    );
+  }
+  if (existing.createdAt !== incoming.createdAt) {
+    throw new Error(`Cannot modify createdAt timestamp of physical board "${existing.boardId}".`);
+  }
+  if ((existing.legacySourceProjectId ?? null) !== (incoming.legacySourceProjectId ?? null)) {
+    throw new Error(
+      `Cannot modify legacySourceProjectId of physical board "${existing.boardId}".`
+    );
+  }
+}
+
+/**
+ * Produce a new board snapshot applying ONLY descriptive metadata changes (`name`, `updatedAt`)
+ * while guaranteeing every physical identity field remains verbatim identical.
+ */
+export function applyBoardMetadataUpdate(
+  existing: ArRegistrationBoard,
+  update: ArBoardMetadataUpdate
+): ArRegistrationBoard {
+  const trimmedName = typeof update.name === 'string' ? update.name.trim() : '';
+  if (!trimmedName) {
+    throw new Error('Board name cannot be empty.');
+  }
+  return {
+    ...existing,
+    name: trimmedName,
+    updatedAt: update.updatedAt ?? new Date().toISOString(),
+  };
+}
+
+const DEFAULT_LOCAL_LOCK_NAME = 'paint-breakdown-ar-board-alloc';
+const IDB_LOCK_DB_NAME = 'paint_breakdown_ar_locks';
+const IDB_LOCK_STORE_NAME = 'leases';
+const DEFAULT_LEASE_TTL_MS = 10_000;
+const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
+
+function openLockDatabase(idb: IDBFactory): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = idb.open(IDB_LOCK_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_LOCK_STORE_NAME)) {
+        db.createObjectStore(IDB_LOCK_STORE_NAME, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () =>
+      reject(req.error ?? new Error('Failed to open IndexedDB lock database.'));
+    req.onblocked = () =>
+      reject(new Error('IndexedDB lock database upgrade was blocked by another tab.'));
+  });
+}
+
+function tryAcquireIdbLease(
+  db: IDBDatabase,
+  lockName: string,
+  owner: string,
+  leaseTtlMs: number
+): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    let acquired = false;
+    const tx = db.transaction(IDB_LOCK_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(IDB_LOCK_STORE_NAME);
+    const getReq = store.get(lockName);
+
+    getReq.onsuccess = () => {
+      const now = Date.now();
+      const existing = getReq.result as IndexedDbLeaseRecord | undefined;
+      if (!existing || existing.expiresAt <= now) {
+        const record: IndexedDbLeaseRecord = {
+          id: lockName,
+          owner,
+          expiresAt: now + leaseTtlMs,
+        };
+        store.put(record);
+        acquired = true;
+      }
+    };
+    getReq.onerror = () => {
+      // Abort transaction so error propagates cleanly
+      try {
+        tx.abort();
+      } catch {
+        // Ignore if already aborted
+      }
+    };
+
+    tx.oncomplete = () => resolve(acquired);
+    tx.onerror = () =>
+      reject(tx.error ?? new Error('IndexedDB lock transaction failed.'));
+    tx.onabort = () => {
+      if (tx.error) {
+        reject(tx.error);
+      } else {
+        resolve(false);
+      }
+    };
+  });
+}
+
+function releaseIdbLease(
+  db: IDBDatabase,
+  lockName: string,
+  owner: string
+): Promise<void> {
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_LOCK_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(IDB_LOCK_STORE_NAME);
+      const getReq = store.get(lockName);
+      getReq.onsuccess = () => {
+        const existing = getReq.result as IndexedDbLeaseRecord | undefined;
+        if (existing && existing.owner === owner) {
+          store.delete(lockName);
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function withIndexedDbLeaseLock<T>(
+  idb: IDBFactory,
+  lockName: string,
+  leaseTtlMs: number,
+  timeoutMs: number,
+  fn: () => Promise<T> | T
+): Promise<T> {
+  const db = await openLockDatabase(idb);
+  const owner = `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random()
+    .toString(36)
+    .slice(2)}`;
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+
+  try {
+    while (Date.now() < deadline) {
+      acquired = await tryAcquireIdbLease(db, lockName, owner, leaseTtlMs);
+      if (acquired) break;
+      const jitterMs = 20 + Math.floor(Math.random() * 45);
+      await new Promise((r) => setTimeout(r, jitterMs));
+    }
+
+    if (!acquired) {
+      throw new Error(
+        'Could not acquire cross-tab local AR board allocation lock before timeout. Another tab may be creating a board — please try again.'
+      );
+    }
+
+    return await fn();
+  } finally {
+    if (acquired) {
+      await releaseIdbLease(db, lockName, owner);
+    }
+    try {
+      db.close();
+    } catch {
+      // Ignore close errors
+    }
+  }
+}
+
+/**
+ * Cross-tab-safe local allocation lock.
+ *
+ * Strategy:
+ * 1. Prefer the Web Locks API (`navigator.locks.request`) when available.
+ * 2. Fall back to an atomic IndexedDB `readwrite` lease transaction with TTL
+ *    (serializable cross-tab isolation enforced by the browser engine).
+ * 3. If neither Web Locks nor IndexedDB is available, FAIL EXPLICITLY rather
+ *    than silently running unlocked across tabs.
+ */
+export async function withLocalAllocationLock<T>(
+  fn: () => Promise<T> | T,
+  options?: LocalAllocationLockOptions
+): Promise<T> {
+  const lockName = options?.lockName ?? DEFAULT_LOCAL_LOCK_NAME;
+  const leaseTtlMs = options?.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
+
+  const g = typeof globalThis !== 'undefined' ? (globalThis as Record<string, unknown>) : {};
+  const nav = g.navigator as
+    | { locks?: { request: <R>(name: string, cb: () => Promise<R>) => Promise<R> } }
+    | undefined;
+
+  const webLocks = options && 'webLocks' in options ? options.webLocks : nav?.locks;
+  if (webLocks?.request) {
+    return webLocks.request(lockName, async () => fn());
+  }
+
+  const idb =
+    options && 'indexedDB' in options
+      ? options.indexedDB
+      : (g.indexedDB as IDBFactory | undefined);
+  if (idb && typeof idb.open === 'function') {
+    return withIndexedDbLeaseLock(idb, lockName, leaseTtlMs, timeoutMs, fn);
+  }
+
+  throw new Error(
+    'Safe cross-tab local AR board allocation is unavailable in this browser (neither Web Locks API nor IndexedDB is supported). Sign in to use cloud allocation or use a modern browser.'
+  );
 }
 
 export const LOCAL_AR_BOARDS_KEY = 'paint_breakdown_ar_boards';
@@ -388,7 +681,8 @@ export function readLocalArMeta(
 export async function createLocalArBoardAtomic(
   request: AtomicBoardRequest,
   legacyRegistrations: readonly ArRegistrationConfig[] = [],
-  storage: Storage = localStorage
+  storage: Storage = localStorage,
+  lockOptions?: LocalAllocationLockOptions
 ): Promise<ArRegistrationBoard> {
   return withLocalAllocationLock(() => {
     const dictionary = request.dictionary ?? DEFAULT_ARUCO_DICTIONARY;
@@ -433,7 +727,7 @@ export async function createLocalArBoardAtomic(
     }
 
     return board;
-  });
+  }, lockOptions);
 }
 
 /**
@@ -449,7 +743,8 @@ export async function deleteLocalArBoardSafe(
     arCalibration?: { boardId?: string } | null;
     arRegistration?: { boardId?: string } | null;
   }>,
-  storage: Storage = localStorage
+  storage: Storage = localStorage,
+  lockOptions?: LocalAllocationLockOptions
 ): Promise<void> {
   return withLocalAllocationLock(() => {
     const refs = findProjectsReferencingBoard(boardId, projects);
@@ -490,7 +785,7 @@ export async function deleteLocalArBoardSafe(
       JSON.stringify({ ...metaMap, [target.dictionary]: nextLedger })
     );
     storage.setItem(LOCAL_AR_BOARDS_KEY, JSON.stringify(nextBoards));
-  });
+  }, lockOptions);
 }
 
 /**
@@ -499,7 +794,8 @@ export async function deleteLocalArBoardSafe(
  */
 export async function saveMigratedLocalArBoardAtomic(
   board: ArRegistrationBoard,
-  storage: Storage = localStorage
+  storage: Storage = localStorage,
+  lockOptions?: LocalAllocationLockOptions
 ): Promise<ArRegistrationBoard> {
   return withLocalAllocationLock(() => {
     if (!isValidArBoardRecord(board)) {
@@ -534,5 +830,109 @@ export async function saveMigratedLocalArBoardAtomic(
     );
     storage.setItem(LOCAL_AR_BOARDS_KEY, JSON.stringify([...currentBoards, board]));
     return board;
-  });
+  }, lockOptions);
+}
+
+/**
+ * Safely update ONLY descriptive metadata (`name`, `updatedAt`) of an existing
+ * local board while preserving its physical identity and ledger reservation.
+ * Rejects unknown board IDs so updates cannot bypass atomic board creation.
+ */
+export async function updateLocalArBoardMetadata(
+  boardId: string,
+  update: ArBoardMetadataUpdate,
+  storage: Storage = localStorage,
+  lockOptions?: LocalAllocationLockOptions
+): Promise<ArRegistrationBoard> {
+  return withLocalAllocationLock(() => {
+    const currentBoards = readLocalArBoards(storage);
+    const idx = currentBoards.findIndex((b) => b.boardId === boardId);
+    if (idx < 0) {
+      throw new Error(
+        `Board "${boardId}" was not found. New boards must be created through atomic allocation.`
+      );
+    }
+
+    const existing = currentBoards[idx];
+    const updated = applyBoardMetadataUpdate(existing, update);
+    assertBoardIdentityImmutable(existing, updated);
+
+    const metaMap = readLocalArMeta(storage);
+    const existingLedger = metaMap[existing.dictionary] ?? null;
+    const nextLedger: ArDictionaryLedger = {
+      dictionary: existing.dictionary,
+      usedMarkerIds: normalizeUsedMarkerIds(existing.dictionary, [
+        ...(existingLedger?.usedMarkerIds ?? []),
+        ...existing.markers.map((m) => m.id),
+      ]),
+      usedBoardIds: normalizeUsedBoardIds([
+        ...(existingLedger?.usedBoardIds ?? []),
+        existing.boardId,
+      ]),
+      updatedAt: updated.updatedAt,
+    };
+
+    const nextBoards = [...currentBoards];
+    nextBoards[idx] = updated;
+    storage.setItem(
+      LOCAL_AR_META_KEY,
+      JSON.stringify({ ...metaMap, [existing.dictionary]: nextLedger })
+    );
+    storage.setItem(LOCAL_AR_BOARDS_KEY, JSON.stringify(nextBoards));
+    return updated;
+  }, lockOptions);
+}
+
+/**
+ * Save an existing local board while strictly rejecting any physical identity
+ * change or attempt to create a new board outside atomic allocation.
+ */
+export async function saveExistingLocalArBoardSafe(
+  board: ArRegistrationBoard,
+  storage: Storage = localStorage,
+  lockOptions?: LocalAllocationLockOptions
+): Promise<ArRegistrationBoard> {
+  if (!isValidArBoardRecord(board)) {
+    throw new Error('Cannot save invalid AR registration board data.');
+  }
+  return withLocalAllocationLock(() => {
+    const currentBoards = readLocalArBoards(storage);
+    const idx = currentBoards.findIndex((b) => b.boardId === board.boardId);
+    if (idx < 0) {
+      throw new Error(
+        `Board "${board.boardId}" does not exist. New boards must be created through atomic allocation.`
+      );
+    }
+
+    const existing = currentBoards[idx];
+    assertBoardIdentityImmutable(existing, board);
+    const updated = applyBoardMetadataUpdate(existing, {
+      name: board.name,
+      updatedAt: board.updatedAt,
+    });
+
+    const metaMap = readLocalArMeta(storage);
+    const existingLedger = metaMap[existing.dictionary] ?? null;
+    const nextLedger: ArDictionaryLedger = {
+      dictionary: existing.dictionary,
+      usedMarkerIds: normalizeUsedMarkerIds(existing.dictionary, [
+        ...(existingLedger?.usedMarkerIds ?? []),
+        ...existing.markers.map((m) => m.id),
+      ]),
+      usedBoardIds: normalizeUsedBoardIds([
+        ...(existingLedger?.usedBoardIds ?? []),
+        existing.boardId,
+      ]),
+      updatedAt: updated.updatedAt,
+    };
+
+    const nextBoards = [...currentBoards];
+    nextBoards[idx] = updated;
+    storage.setItem(
+      LOCAL_AR_META_KEY,
+      JSON.stringify({ ...metaMap, [existing.dictionary]: nextLedger })
+    );
+    storage.setItem(LOCAL_AR_BOARDS_KEY, JSON.stringify(nextBoards));
+    return updated;
+  }, lockOptions);
 }

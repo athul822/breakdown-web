@@ -13,19 +13,25 @@ import {
   doc,
   setDoc,
   deleteDoc,
+  deleteField,
   query,
   where,
   onSnapshot,
   getDocs,
   runTransaction,
-  DocumentData
+  DocumentData,
+  DocumentSnapshot
 } from 'firebase/firestore';
 import { UnifiedPalette } from '../types/palette';
 import { BreakdownProject } from '../types/project';
 import { ArRegistrationBoard, ArRegistrationConfig, ArucoDictionaryId } from '../ar/types';
 import {
+  ArBoardMetadataUpdate,
   ArDictionaryLedger,
   AtomicBoardRequest,
+  applyBoardMetadataUpdate,
+  assertBoardIdentityImmutable,
+  extractProjectReferencedBoardIds,
   extractSeedIdsForDictionary,
   findProjectsReferencingBoard,
   isValidArBoardRecord,
@@ -127,12 +133,13 @@ export const subscribeToUserPalettes = (
   );
 };
 
-// Save a breakdown project to Firestore
+// Save a breakdown project to Firestore while atomically maintaining board
+// `referencedByProjectIds` and blocking attachment to boards currently marked `deleting`.
 export const saveProjectToFirestore = async (userId: string, project: BreakdownProject) => {
   try {
     const projectRef = doc(db, 'users', userId, 'projects', project.id);
-    
-    // Compress the original image before saving to avoid Firestore's 1MB limit & slow uploads
+
+    // Compress the original image BEFORE entering the transaction to keep tx fast
     let compressedImage = project.originalImage;
     if (project.originalImage) {
       try {
@@ -165,18 +172,139 @@ export const saveProjectToFirestore = async (userId: string, project: BreakdownP
       payload.arRegistration = project.arRegistration;
     }
 
-    await setDoc(projectRef, payload);
+    const nextBoardIds = extractProjectReferencedBoardIds(project);
+    const nextCalibrationBoardId = project.arCalibration?.boardId?.trim() || null;
+
+    await runTransaction(db, async (tx) => {
+      const existingProjectSnap = await tx.get(projectRef);
+      const existingData = existingProjectSnap.exists() ? existingProjectSnap.data() : null;
+      const prevBoardIds = existingData
+        ? extractProjectReferencedBoardIds({
+            arCalibration: existingData.arCalibration ?? null,
+            arRegistration: existingData.arRegistration ?? null,
+          })
+        : [];
+      const prevCalibrationBoardId =
+        typeof existingData?.arCalibration?.boardId === 'string'
+          ? existingData.arCalibration.boardId.trim()
+          : null;
+
+      // Read every affected board document BEFORE issuing any writes (Firestore requirement)
+      const allBoardIds = normalizeUsedBoardIds([...prevBoardIds, ...nextBoardIds]);
+      const boardSnaps = new Map<string, DocumentSnapshot<DocumentData>>();
+      for (const boardId of allBoardIds) {
+        const boardRef = doc(db, 'users', userId, 'arBoards', boardId);
+        boardSnaps.set(boardId, await tx.get(boardRef));
+      }
+
+      // Validate that every retained/new referenced board can accept this project
+      for (const boardId of nextBoardIds) {
+        const boardSnap = boardSnaps.get(boardId)!;
+        if (boardSnap.exists()) {
+          const data = boardSnap.data();
+          if (data.lifecycleState === 'deleting') {
+            throw new Error(
+              `Cannot save project "${project.name}": registration board ${boardId} is currently being deleted. Select a different board or retry after deletion cancels.`
+            );
+          }
+        } else if (nextCalibrationBoardId === boardId && prevCalibrationBoardId !== boardId) {
+          throw new Error(
+            `Cannot assign project "${project.name}" to registration board ${boardId}: board does not exist or has been deleted.`
+          );
+        }
+      }
+
+      // Apply reference additions for retained/newly attached boards
+      for (const boardId of nextBoardIds) {
+        const boardSnap = boardSnaps.get(boardId)!;
+        if (!boardSnap.exists()) continue;
+        const data = boardSnap.data();
+        const currentRefs = Array.isArray(data.referencedByProjectIds)
+          ? data.referencedByProjectIds
+          : [];
+        const updatedRefs = normalizeUsedBoardIds([...currentRefs, project.id]);
+        if (
+          updatedRefs.length !== currentRefs.length ||
+          updatedRefs.some((id, idx) => id !== currentRefs[idx]) ||
+          data.lifecycleState !== 'active'
+        ) {
+          const boardRef = doc(db, 'users', userId, 'arBoards', boardId);
+          tx.set(
+            boardRef,
+            {
+              lifecycleState: 'active',
+              referencedByProjectIds: updatedRefs,
+            },
+            { merge: true }
+          );
+        }
+      }
+
+      // Apply reference removals for detached boards
+      for (const boardId of prevBoardIds) {
+        if (nextBoardIds.includes(boardId)) continue;
+        const boardSnap = boardSnaps.get(boardId)!;
+        if (!boardSnap.exists()) continue;
+        const data = boardSnap.data();
+        const currentRefs: string[] = Array.isArray(data.referencedByProjectIds)
+          ? data.referencedByProjectIds
+          : [];
+        const updatedRefs = normalizeUsedBoardIds(
+          currentRefs.filter((id) => id !== project.id)
+        );
+        const boardRef = doc(db, 'users', userId, 'arBoards', boardId);
+        tx.set(
+          boardRef,
+          { referencedByProjectIds: updatedRefs },
+          { merge: true }
+        );
+      }
+
+      tx.set(projectRef, payload);
+    });
   } catch (error) {
     console.error('Error saving project to Firestore:', error);
     throw error;
   }
 };
 
-// Delete a breakdown project from Firestore
+// Delete a breakdown project from Firestore and atomically remove its ID from any
+// referenced AR board's `referencedByProjectIds`.
 export const deleteProjectFromFirestore = async (userId: string, projectId: string) => {
   try {
     const projectRef = doc(db, 'users', userId, 'projects', projectId);
-    await deleteDoc(projectRef);
+    await runTransaction(db, async (tx) => {
+      const projectSnap = await tx.get(projectRef);
+      if (!projectSnap.exists()) return;
+
+      const data = projectSnap.data();
+      const prevBoardIds = extractProjectReferencedBoardIds({
+        arCalibration: data.arCalibration ?? null,
+        arRegistration: data.arRegistration ?? null,
+      });
+
+      const boardSnaps = new Map<string, DocumentSnapshot<DocumentData>>();
+      for (const boardId of prevBoardIds) {
+        const boardRef = doc(db, 'users', userId, 'arBoards', boardId);
+        boardSnaps.set(boardId, await tx.get(boardRef));
+      }
+
+      for (const boardId of prevBoardIds) {
+        const boardSnap = boardSnaps.get(boardId)!;
+        if (!boardSnap.exists()) continue;
+        const bData = boardSnap.data();
+        const currentRefs: string[] = Array.isArray(bData.referencedByProjectIds)
+          ? bData.referencedByProjectIds
+          : [];
+        const updatedRefs = normalizeUsedBoardIds(
+          currentRefs.filter((id) => id !== projectId)
+        );
+        const boardRef = doc(db, 'users', userId, 'arBoards', boardId);
+        tx.set(boardRef, { referencedByProjectIds: updatedRefs }, { merge: true });
+      }
+
+      tx.delete(projectRef);
+    });
   } catch (error) {
     console.error('Error deleting project from Firestore:', error);
     throw error;
@@ -274,17 +402,134 @@ function parseArBoardDoc(data: DocumentData): ArRegistrationBoard | null {
   return isValidArBoardRecord(board) ? board : null;
 }
 
-// Save a reusable physical AR registration board to Firestore (validated)
+// Update ONLY descriptive metadata (name, updatedAt) of an existing physical AR board.
+// Never modifies marker IDs, dictionary, coordinates, dimensions, or lifecycle/reference fields.
+export const updateArBoardMetadataInFirestore = async (
+  userId: string,
+  boardId: string,
+  update: ArBoardMetadataUpdate
+): Promise<ArRegistrationBoard> => {
+  const boardRef = doc(db, 'users', userId, 'arBoards', boardId);
+  return runTransaction(db, async (tx) => {
+    const boardSnap = await tx.get(boardRef);
+    if (!boardSnap.exists()) {
+      throw new Error(
+        `Board "${boardId}" was not found. New boards must be created through atomic allocation.`
+      );
+    }
+
+    const existing = parseArBoardDoc(boardSnap.data());
+    if (!existing) {
+      throw new Error(`Board "${boardId}" contains corrupted physical geometry data.`);
+    }
+
+    const metaRef = doc(db, 'users', userId, 'arMeta', existing.dictionary);
+    const metaSnap = await tx.get(metaRef);
+
+    const updated = applyBoardMetadataUpdate(existing, update);
+    assertBoardIdentityImmutable(existing, updated);
+
+    // Ensure marker IDs & boardId remain recorded in the monotonic ledger
+    const currentUsedMarkers =
+      metaSnap.exists() && Array.isArray(metaSnap.data().usedMarkerIds)
+        ? metaSnap.data().usedMarkerIds
+        : [];
+    const currentUsedBoards =
+      metaSnap.exists() && Array.isArray(metaSnap.data().usedBoardIds)
+        ? metaSnap.data().usedBoardIds
+        : [];
+
+    tx.set(metaRef, {
+      dictionary: existing.dictionary,
+      usedMarkerIds: normalizeUsedMarkerIds(existing.dictionary, [
+        ...currentUsedMarkers,
+        ...existing.markers.map((m) => m.id),
+      ]),
+      usedBoardIds: normalizeUsedBoardIds([...currentUsedBoards, existing.boardId]),
+      updatedAt: updated.updatedAt,
+      userId,
+    });
+
+    // Merge ONLY descriptive metadata so physical identity, lifecycleState,
+    // and referencedByProjectIds remain strictly untouched.
+    tx.set(
+      boardRef,
+      {
+        name: updated.name,
+        updatedAt: updated.updatedAt,
+      },
+      { merge: true }
+    );
+
+    return updated;
+  });
+};
+
+// Save an existing reusable physical AR registration board to Firestore.
+// Enforces physical identity immutability and rejects unknown boards so updates
+// cannot bypass atomic marker ID allocation.
 export const saveArBoardToFirestore = async (
   userId: string,
   board: ArRegistrationBoard
-) => {
+): Promise<ArRegistrationBoard> => {
   if (!isValidArBoardRecord(board)) {
     throw new Error('Refusing to save invalid AR registration board data.');
   }
+
+  const boardRef = doc(db, 'users', userId, 'arBoards', board.boardId);
   try {
-    const boardRef = doc(db, 'users', userId, 'arBoards', board.boardId);
-    await setDoc(boardRef, serializeArBoardPayload(userId, board));
+    return await runTransaction(db, async (tx) => {
+      const boardSnap = await tx.get(boardRef);
+      if (!boardSnap.exists()) {
+        throw new Error(
+          `Board "${board.boardId}" does not exist. New boards must be created through atomic allocation (createArBoardAtomicInFirestore).`
+        );
+      }
+
+      const existing = parseArBoardDoc(boardSnap.data());
+      if (!existing) {
+        throw new Error(`Existing board "${board.boardId}" failed validation.`);
+      }
+
+      assertBoardIdentityImmutable(existing, board);
+      const updated = applyBoardMetadataUpdate(existing, {
+        name: board.name,
+        updatedAt: board.updatedAt,
+      });
+
+      const metaRef = doc(db, 'users', userId, 'arMeta', existing.dictionary);
+      const metaSnap = await tx.get(metaRef);
+      const currentUsedMarkers =
+        metaSnap.exists() && Array.isArray(metaSnap.data().usedMarkerIds)
+          ? metaSnap.data().usedMarkerIds
+          : [];
+      const currentUsedBoards =
+        metaSnap.exists() && Array.isArray(metaSnap.data().usedBoardIds)
+          ? metaSnap.data().usedBoardIds
+          : [];
+
+      tx.set(metaRef, {
+        dictionary: existing.dictionary,
+        usedMarkerIds: normalizeUsedMarkerIds(existing.dictionary, [
+          ...currentUsedMarkers,
+          ...existing.markers.map((m) => m.id),
+        ]),
+        usedBoardIds: normalizeUsedBoardIds([...currentUsedBoards, existing.boardId]),
+        updatedAt: updated.updatedAt,
+        userId,
+      });
+
+      tx.set(
+        boardRef,
+        {
+          name: updated.name,
+          updatedAt: updated.updatedAt,
+        },
+        { merge: true }
+      );
+
+      return updated;
+    });
   } catch (error) {
     console.error('Error saving AR board to Firestore:', error);
     throw error;
@@ -373,7 +618,11 @@ export const createArBoardAtomicInFirestore = async (
           updatedAt: nextLedger.updatedAt,
           userId,
         });
-        tx.set(boardRef, serializeArBoardPayload(userId, board));
+        tx.set(boardRef, {
+          ...serializeArBoardPayload(userId, board),
+          lifecycleState: 'active',
+          referencedByProjectIds: [],
+        });
         return board;
       });
 
@@ -446,55 +695,195 @@ export const saveMigratedArBoardAtomicInFirestore = async (
       }
     }
 
-    tx.set(boardRef, serializeArBoardPayload(userId, board));
+    tx.set(boardRef, {
+      ...serializeArBoardPayload(userId, board),
+      lifecycleState: 'active',
+      referencedByProjectIds: [],
+    });
     return board;
   });
 };
 
-// Safely delete a reusable AR registration board from Firestore.
-// Checks fresh project documents first so boards still referenced by any project
-// (including projects updated in another tab) cannot be deleted.
-// Keeps deleted board marker IDs permanently reserved in `arMeta/{dictionary}`.
+// Safely delete a reusable AR registration board from Firestore using a 2-phase
+// lifecycle lock (`active` -> `deleting` -> verify projects -> delete):
+//   Phase 1: Atomically mark the board `lifecycleState: 'deleting'` if no active
+//            references exist (verified against fresh `projects` if stale ids remain).
+//            From this moment, `saveProjectToFirestore` transactions see `'deleting'`
+//            and refuse to attach any new/updated project to this board.
+//   Phase 2: Scan all `projects` docs to catch legacy Stage 1 `arRegistration` or
+//            pre-Stage-1.2.1 references not yet recorded in `referencedByProjectIds`.
+//            If any reference is found, atomically roll back to `'active'` and throw.
+//   Phase 3: Atomically keep deleted marker IDs & boardId permanently reserved in
+//            `arMeta/{dictionary}` and delete the board document.
 export const deleteArBoardSafelyFromFirestore = async (
   userId: string,
   boardId: string
 ): Promise<void> => {
-  const projectsSnap = await getDocs(collection(db, 'users', userId, 'projects'));
-  const remoteProjects: Array<{
-    id: string;
-    name: string;
-    arCalibration?: { boardId?: string } | null;
-    arRegistration?: { boardId?: string } | null;
-  }> = [];
+  const boardRef = doc(db, 'users', userId, 'arBoards', boardId);
 
-  projectsSnap.forEach((docSnap) => {
-    const data = docSnap.data();
-    remoteProjects.push({
-      id: data.id || docSnap.id,
-      name: data.name || docSnap.id,
-      arCalibration: data.arCalibration ?? null,
-      arRegistration: data.arRegistration ?? null,
+  const loadRemoteProjects = async () => {
+    const projectsSnap = await getDocs(collection(db, 'users', userId, 'projects'));
+    const remoteProjects: Array<{
+      id: string;
+      name: string;
+      arCalibration?: { boardId?: string } | null;
+      arRegistration?: { boardId?: string } | null;
+    }> = [];
+    projectsSnap.forEach((docSnap) => {
+      const data = docSnap.data();
+      remoteProjects.push({
+        id: data.id || docSnap.id,
+        name: data.name || docSnap.id,
+        arCalibration: data.arCalibration ?? null,
+        arRegistration: data.arRegistration ?? null,
+      });
     });
-  });
+    return remoteProjects;
+  };
 
-  const refs = findProjectsReferencingBoard(boardId, remoteProjects);
-  if (refs.length > 0) {
+  const formatBlockedError = (
+    refs: ReturnType<typeof findProjectsReferencingBoard>
+  ) => {
     const names = refs.map((r) => `"${r.projectName}"`).join(', ');
-    throw new Error(
+    return new Error(
       `Cannot delete board ${boardId} because it is still referenced by ${refs.length} project${
         refs.length === 1 ? '' : 's'
       }: ${names}. Reassign those projects to another board first.`
     );
-  }
+  };
 
-  const boardRef = doc(db, 'users', userId, 'arBoards', boardId);
-  await runTransaction(db, async (tx) => {
+  // Phase 1: Atomically claim `lifecycleState: 'deleting'`
+  const phase1Result = await runTransaction(db, async (tx) => {
     const boardSnap = await tx.get(boardRef);
     if (!boardSnap.exists()) {
       throw new Error(`Board ${boardId} was not found in your account.`);
     }
 
-    const parsed = parseArBoardDoc(boardSnap.data());
+    const data = boardSnap.data();
+    const recordedRefs = normalizeUsedBoardIds(
+      Array.isArray(data.referencedByProjectIds) ? data.referencedByProjectIds : []
+    );
+
+    if (recordedRefs.length > 0) {
+      return { claimed: false as const, recordedRefs };
+    }
+
+    if (data.lifecycleState !== 'deleting') {
+      const now = new Date().toISOString();
+      tx.set(
+        boardRef,
+        {
+          lifecycleState: 'deleting',
+          deletingStartedAt: now,
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+    }
+
+    return { claimed: true as const, recordedRefs: [] as string[] };
+  });
+
+  if (!phase1Result.claimed) {
+    // Verify against authoritative project docs (self-heals stale IDs if deleted out-of-band)
+    const remoteProjects = await loadRemoteProjects();
+    const liveRefs = findProjectsReferencingBoard(boardId, remoteProjects);
+    if (liveRefs.length > 0) {
+      throw formatBlockedError(liveRefs);
+    }
+
+    // Recorded refs were stale — clear them and claim `'deleting'` atomically
+    await runTransaction(db, async (tx) => {
+      const boardSnap = await tx.get(boardRef);
+      if (!boardSnap.exists()) {
+        throw new Error(`Board ${boardId} was not found in your account.`);
+      }
+      const data = boardSnap.data();
+      const currentRefs = normalizeUsedBoardIds(
+        Array.isArray(data.referencedByProjectIds) ? data.referencedByProjectIds : []
+      );
+      if (currentRefs.some((id) => !phase1Result.recordedRefs.includes(id))) {
+        throw new Error(
+          `Cannot delete board ${boardId} because a project was just linked to it. Please try again.`
+        );
+      }
+      const now = new Date().toISOString();
+      tx.set(
+        boardRef,
+        {
+          referencedByProjectIds: [],
+          lifecycleState: 'deleting',
+          deletingStartedAt: now,
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+    });
+  }
+
+  // Phase 2: Full scan for any legacy Stage 1 / pre-Stage-1.2.1 references
+  const remoteProjects = await loadRemoteProjects();
+  const refs = findProjectsReferencingBoard(boardId, remoteProjects);
+  if (refs.length > 0) {
+    // Roll back `'deleting'` -> `'active'` and backfill discovered project IDs
+    await runTransaction(db, async (tx) => {
+      const boardSnap = await tx.get(boardRef);
+      if (!boardSnap.exists()) return;
+      const data = boardSnap.data();
+      const currentRefs = Array.isArray(data.referencedByProjectIds)
+        ? data.referencedByProjectIds
+        : [];
+      const mergedRefs = normalizeUsedBoardIds([
+        ...currentRefs,
+        ...refs.map((r) => r.projectId),
+      ]);
+      tx.set(
+        boardRef,
+        {
+          lifecycleState: 'active',
+          deletingStartedAt: deleteField(),
+          referencedByProjectIds: mergedRefs,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    });
+    throw formatBlockedError(refs);
+  }
+
+  // Phase 3: Permanently reserve marker IDs & delete board doc atomically
+  await runTransaction(db, async (tx) => {
+    const boardSnap = await tx.get(boardRef);
+    if (!boardSnap.exists()) {
+      return;
+    }
+
+    const data = boardSnap.data();
+    const currentRefs = normalizeUsedBoardIds(
+      Array.isArray(data.referencedByProjectIds) ? data.referencedByProjectIds : []
+    );
+    if (currentRefs.length > 0) {
+      tx.set(
+        boardRef,
+        {
+          lifecycleState: 'active',
+          deletingStartedAt: deleteField(),
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+      throw new Error(
+        `Cannot delete board ${boardId} because a project reference was added concurrently.`
+      );
+    }
+
+    if (data.lifecycleState !== 'deleting') {
+      throw new Error(
+        `Board ${boardId} changed state during deletion. Please retry.`
+      );
+    }
+
+    const parsed = parseArBoardDoc(data);
     if (parsed) {
       const metaRef = doc(db, 'users', userId, 'arMeta', parsed.dictionary);
       const metaSnap = await tx.get(metaRef);
