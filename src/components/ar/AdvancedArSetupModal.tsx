@@ -17,6 +17,7 @@ import {
   ArrowRightLeft,
   Archive,
   Trash2,
+  Camera,
 } from 'lucide-react';
 import {
   AtomicBoardRequest,
@@ -49,6 +50,7 @@ import {
 import { BreakdownProject } from '../../types/project';
 import { StudioMode } from '../Toolbar';
 import RegistrationBoardPreview, { PreviewMode } from './RegistrationBoardPreview';
+import OverheadCameraScreen from './OverheadCameraScreen';
 
 interface AdvancedArSetupModalProps {
   /** Project being calibrated (null if opened from an unsaved studio session). */
@@ -159,6 +161,7 @@ export default function AdvancedArSetupModal({
 
   // UI feedback states
   const [previewMode, setPreviewMode] = useState<PreviewMode>('board');
+  const [showCameraScreen, setShowCameraScreen] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{
     type: 'success' | 'error';
@@ -579,6 +582,20 @@ export default function AdvancedArSetupModal({
   };
 
   const canPreviewLegacy = !selectedBoard && Boolean(legacyRegistration);
+
+  if (showCameraScreen && selectedBoard) {
+    return (
+      <OverheadCameraScreen
+        board={selectedBoard}
+        projectName={workingProject?.name ?? null}
+        onBack={() => setShowCameraScreen(false)}
+        onClose={() => {
+          setShowCameraScreen(false);
+          onClose();
+        }}
+      />
+    );
+  }
 
   return (
     <div
@@ -1054,28 +1071,42 @@ export default function AdvancedArSetupModal({
                       </div>
                     </dl>
 
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleDownloadSelectedBoardPdf}
-                        className="flex-1 flex items-center justify-center gap-2 py-2 px-3 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-100 font-semibold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        <Download className="w-3.5 h-3.5 text-amber-500" />
-                        <span>Download / Reprint PDF</span>
-                      </button>
+                    <div className="space-y-2">
                       <button
                         type="button"
                         onClick={() => {
-                          setConfirmDeleteBoardId(selectedBoard.boardId);
                           setStatusMessage(null);
+                          setShowCameraScreen(true);
                         }}
-                        disabled={isSaving}
-                        className="flex items-center justify-center gap-1.5 py-2 px-3 bg-slate-950 hover:bg-red-950/40 border border-slate-700 hover:border-red-800/70 text-slate-300 hover:text-red-300 font-semibold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
-                        title="Delete board from library"
+                        className="w-full flex items-center justify-center gap-2 py-2.5 px-3 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Delete</span>
+                        <Camera className="w-3.5 h-3.5" />
+                        <span>Open Camera &amp; Detect Board</span>
                       </button>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleDownloadSelectedBoardPdf}
+                          className="flex-1 flex items-center justify-center gap-2 py-2 px-3 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-100 font-semibold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5 text-amber-500" />
+                          <span>Download / Reprint PDF</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmDeleteBoardId(selectedBoard.boardId);
+                            setStatusMessage(null);
+                          }}
+                          disabled={isSaving}
+                          className="flex items-center justify-center gap-1.5 py-2 px-3 bg-slate-950 hover:bg-red-950/40 border border-slate-700 hover:border-red-800/70 text-slate-300 hover:text-red-300 font-semibold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                          title="Delete board from library"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Delete</span>
+                        </button>
+                      </div>
                     </div>
 
                     {/* Inline Delete Confirmation / Dependency Block */}

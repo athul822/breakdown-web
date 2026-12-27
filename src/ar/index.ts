@@ -11,3 +11,6 @@ export * from './allocation';
 export * from './boardService';
 export * from './registrationService';
 export * from './pdfGenerator';
+export * from './cameraTypes';
+export * from './cameraService';
+export * from './markerDetectionService';

@@ -1,0 +1,1053 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Dedicated Stage 2A Advanced AR camera screen for fixed overhead camera
+ * monitoring and live recognition of a saved reusable physical ArUco board.
+ *
+ * Strictly scoped to Stage 2A:
+ *   - Live camera preview & device selection
+ *   - Real-time ArUco detection (Web Worker off main thread)
+ *   - Saved board matching by marker ID & semantic corner (TL/TR/BR/BL)
+ *   - Rotation/mirror orientation check & multi-frame stability indicator
+ *
+ * Does NOT compute homography, perspective correction, or project artwork.
+ */
+
+import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import {
+  ArrowLeft,
+  Camera,
+  CameraOff,
+  CheckCircle2,
+  AlertTriangle,
+  Pause,
+  Play,
+  RefreshCw,
+  Scan,
+  ShieldAlert,
+  X,
+} from 'lucide-react';
+import {
+  ArBoardDetectionController,
+  ArRegistrationBoard,
+  BoardDetectionResult,
+  BoardDetectionStatus,
+  CameraService,
+  CameraServiceState,
+  DEFAULT_DETECTION_LOOP_CONFIG,
+  MarkerCornerId,
+} from '../../ar';
+
+interface OverheadCameraScreenProps {
+  /** The saved reusable physical registration board to recognise. */
+  board: ArRegistrationBoard;
+  /** Optional project name for studio workflow context. */
+  projectName?: string | null;
+  /** Return to the Advanced AR setup screen (stops camera cleanly). */
+  onBack: () => void;
+  /** Close the entire Advanced AR workflow (stops camera cleanly). */
+  onClose: () => void;
+}
+
+const CORNER_ORDER: readonly MarkerCornerId[] = ['TL', 'TR', 'BR', 'BL'];
+const FPS_OPTIONS = [5, 10, 15, 20] as const;
+const STABILITY_OPTIONS = [3, 5, 8, 12] as const;
+
+interface StatusDisplayMeta {
+  label: string;
+  detail: string;
+  tone: 'neutral' | 'amber' | 'emerald' | 'red';
+}
+
+function getCameraOrDetectionStatusMeta(
+  cameraState: CameraServiceState,
+  result: BoardDetectionResult | null,
+  isPaused: boolean
+): StatusDisplayMeta {
+  if (cameraState.status === 'waiting-for-permission') {
+    return {
+      label: 'Waiting for permission',
+      detail: 'Approve camera access in your browser prompt to start the overhead feed.',
+      tone: 'amber',
+    };
+  }
+  if (cameraState.status === 'permission-denied') {
+    return {
+      label: 'Camera unavailable',
+      detail: cameraState.error?.message || 'Camera permission was denied.',
+      tone: 'red',
+    };
+  }
+  if (cameraState.status === 'unavailable') {
+    return {
+      label: 'Camera unavailable',
+      detail: cameraState.error?.message || 'No video input device is available.',
+      tone: 'red',
+    };
+  }
+  if (cameraState.status === 'disconnected') {
+    return {
+      label: 'Camera unavailable',
+      detail: cameraState.error?.message || 'Camera was disconnected.',
+      tone: 'red',
+    };
+  }
+  if (cameraState.status === 'error') {
+    return {
+      label: 'Camera unavailable',
+      detail: cameraState.error?.message || 'Could not open the selected camera stream.',
+      tone: 'red',
+    };
+  }
+  if (cameraState.status === 'idle') {
+    return {
+      label: 'Waiting for permission',
+      detail: 'Start the camera to begin live registration board detection.',
+      tone: 'neutral',
+    };
+  }
+  if (isPaused) {
+    return {
+      label: 'Detection paused',
+      detail: 'Live camera preview remains active. Resume detection to continue checking markers.',
+      tone: 'neutral',
+    };
+  }
+
+  const status: BoardDetectionStatus = result?.detectionStatus ?? 'searching';
+  switch (status) {
+    case 'board-recognised':
+      return {
+        label: 'Board recognised',
+        detail:
+          result?.stability.stabilityState === 'holding'
+            ? 'Holding recognition lock while a marker momentarily flickered.'
+            : result?.orientation.isMirrored
+            ? 'All four board markers confirmed (mirrored camera feed detected).'
+            : 'All four board markers confirmed and stable.',
+        tone: 'emerald',
+      };
+    case 'four-detected':
+      return {
+        label: 'Four markers detected',
+        detail: 'All four expected markers are visible. Confirming stability across frames...',
+        tone: 'emerald',
+      };
+    case 'three-of-four':
+      return {
+        label: 'Three of four markers detected',
+        detail: 'One corner marker is missing or obscured. Check lighting, glare, and framing.',
+        tone: 'amber',
+      };
+    case 'detecting-markers':
+      return {
+        label: 'Detecting markers',
+        detail: `${result?.detectedMarkers.length ?? 0} of 4 markers from the selected board are currently visible.`,
+        tone: 'amber',
+      };
+    case 'board-orientation-ambiguous':
+      return {
+        label: 'Board orientation ambiguous',
+        detail:
+          result?.orientation.ambiguityReason ||
+          'All four markers were seen, but their spatial layout could not be verified.',
+        tone: 'red',
+      };
+    case 'board-not-recognised':
+      return {
+        label: 'Board not recognised',
+        detail:
+          'Visible marker IDs do not match the selected registration board. Confirm you placed the correct printed board.',
+        tone: 'red',
+      };
+    case 'searching':
+    default:
+      return {
+        label: 'Searching for registration board',
+        detail: 'Place the four printed ArUco markers flat within the overhead camera view.',
+        tone: 'neutral',
+      };
+  }
+}
+
+/**
+ * Compute the rendered pixel rectangle of an `object-contain` video inside its container
+ * so canvas overlays align accurately with the live video pixels regardless of aspect ratio.
+ */
+function computeContainedVideoRect(
+  containerW: number,
+  containerH: number,
+  videoW: number,
+  videoH: number
+): { offsetX: number; offsetY: number; renderW: number; renderH: number } {
+  if (containerW <= 0 || containerH <= 0 || videoW <= 0 || videoH <= 0) {
+    return { offsetX: 0, offsetY: 0, renderW: containerW, renderH: containerH };
+  }
+  const containerAspect = containerW / containerH;
+  const videoAspect = videoW / videoH;
+  if (videoAspect > containerAspect) {
+    const renderW = containerW;
+    const renderH = containerW / videoAspect;
+    return {
+      offsetX: 0,
+      offsetY: (containerH - renderH) / 2,
+      renderW,
+      renderH,
+    };
+  }
+  const renderH = containerH;
+  const renderW = containerH * videoAspect;
+  return {
+    offsetX: (containerW - renderW) / 2,
+    offsetY: 0,
+    renderW,
+    renderH,
+  };
+}
+
+/**
+ * Render marker outlines, semantic corner labels (TL/TR/BR/BL), rotation anchor dots,
+ * and unknown-marker warnings directly onto the overlay canvas — outside React state.
+ */
+function drawDetectionOverlay(
+  canvas: HTMLCanvasElement,
+  video: HTMLVideoElement,
+  result: BoardDetectionResult | null
+): void {
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(1, Math.round(rect.width));
+  const cssH = Math.max(1, Math.round(rect.height));
+  const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+
+  const targetW = Math.round(cssW * dpr);
+  const targetH = Math.round(cssH * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  if (!result || video.videoWidth <= 0 || video.videoHeight <= 0) return;
+
+  const fit = computeContainedVideoRect(cssW, cssH, result.frameWidth, result.frameHeight);
+  const sx = fit.renderW / result.frameWidth;
+  const sy = fit.renderH / result.frameHeight;
+
+  const mapPt = (x: number, y: number) => ({
+    x: fit.offsetX + x * sx,
+    y: fit.offsetY + y * sy,
+  });
+
+  // 1. Draw subtle dashed connecting frame when all 4 matched board markers are present
+  if (result.detectedMarkers.length === 4) {
+    const byCorner = new Map(result.detectedMarkers.map((m) => [m.corner, m]));
+    const tl = byCorner.get('TL');
+    const tr = byCorner.get('TR');
+    const br = byCorner.get('BR');
+    const bl = byCorner.get('BL');
+    if (tl && tr && br && bl) {
+      const centers = [tl, tr, br, bl].map((m) => mapPt(m.center.x, m.center.y));
+      const frameColor =
+        result.orientation.orientationStatus === 'ambiguous'
+          ? 'rgba(248, 113, 113, 0.8)'
+          : result.detectionStatus === 'board-recognised'
+          ? 'rgba(52, 211, 153, 0.7)'
+          : 'rgba(251, 191, 36, 0.7)';
+
+      ctx.save();
+      ctx.strokeStyle = frameColor;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([7, 5]);
+      ctx.beginPath();
+      ctx.moveTo(centers[0].x, centers[0].y);
+      ctx.lineTo(centers[1].x, centers[1].y);
+      ctx.lineTo(centers[2].x, centers[2].y);
+      ctx.lineTo(centers[3].x, centers[3].y);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // 2. Draw matched board markers
+  const matchedStroke =
+    result.orientation.orientationStatus === 'ambiguous'
+      ? '#f87171'
+      : result.detectionStatus === 'board-recognised' || result.detectionStatus === 'four-detected'
+      ? '#34d399'
+      : '#f59e0b';
+
+  const matchedFill =
+    result.orientation.orientationStatus === 'ambiguous'
+      ? 'rgba(248, 113, 113, 0.14)'
+      : result.detectionStatus === 'board-recognised' || result.detectionStatus === 'four-detected'
+      ? 'rgba(16, 185, 129, 0.14)'
+      : 'rgba(245, 158, 11, 0.12)';
+
+  ctx.font = 'bold 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textBaseline = 'middle';
+
+  for (const m of result.detectedMarkers) {
+    const pts = m.corners.map((c) => mapPt(c.x, c.y));
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    ctx.lineTo(pts[1].x, pts[1].y);
+    ctx.lineTo(pts[2].x, pts[2].y);
+    ctx.lineTo(pts[3].x, pts[3].y);
+    ctx.closePath();
+    ctx.fillStyle = matchedFill;
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = matchedStroke;
+    ctx.stroke();
+
+    // Mark the marker's logical top-left corner (index 0) to confirm rotation visually
+    ctx.beginPath();
+    ctx.arc(pts[0].x, pts[0].y, 4.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#0f172a';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = matchedStroke;
+    ctx.stroke();
+
+    // Label pill centered over marker
+    const center = mapPt(m.center.x, m.center.y);
+    const label = `${m.corner} #${m.id}`;
+    const textW = ctx.measureText(label).width;
+    const boxW = textW + 14;
+    const boxH = 22;
+    const boxX = center.x - boxW / 2;
+    const boxY = center.y - boxH / 2;
+
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.88)';
+    ctx.strokeStyle = matchedStroke;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(boxX, boxY, boxW, boxH, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = matchedStroke;
+    ctx.textAlign = 'center';
+    ctx.fillText(label, center.x, center.y + 0.5);
+    ctx.restore();
+  }
+
+  // 3. Draw unknown/mismatched markers with dashed red outlines
+  for (const u of result.unknownMarkers) {
+    const pts = u.corners.map((c) => mapPt(c.x, c.y));
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    ctx.lineTo(pts[1].x, pts[1].y);
+    ctx.lineTo(pts[2].x, pts[2].y);
+    ctx.lineTo(pts[3].x, pts[3].y);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(239, 68, 68, 0.1)';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = '#ef4444';
+    ctx.stroke();
+
+    const center = mapPt(u.center.x, u.center.y);
+    const label = `UNK #${u.id}`;
+    const textW = ctx.measureText(label).width;
+    const boxW = textW + 12;
+    const boxH = 20;
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(69, 10, 10, 0.9)';
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(center.x - boxW / 2, center.y - boxH / 2, boxW, boxH, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fca5a5';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, center.x, center.y + 0.5);
+    ctx.restore();
+  }
+}
+
+function buildResultUiSignature(r: BoardDetectionResult): string {
+  const matchedSig = r.detectedMarkers
+    .map((m) => `${m.corner}:${m.id}:${m.rotationQuarterTurns}:${m.mirrored ? 1 : 0}`)
+    .join(',');
+  const unknownSig = r.unknownMarkers
+    .map((u) => u.id)
+    .sort((a, b) => a - b)
+    .join(',');
+  return [
+    r.detectionStatus,
+    r.frameStatus,
+    r.stability.stabilityState,
+    r.stability.consecutiveValidFrames,
+    r.stability.consecutiveInvalidFrames,
+    Math.round(r.stability.stabilityRatio * 100),
+    r.orientation.orientationStatus,
+    matchedSig,
+    unknownSig,
+    r.error ?? '',
+  ].join('|');
+}
+
+export default function OverheadCameraScreen({
+  board,
+  projectName,
+  onBack,
+  onClose,
+}: OverheadCameraScreenProps) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cameraServiceRef = useRef<CameraService | null>(null);
+  const controllerRef = useRef<ArBoardDetectionController | null>(null);
+  const latestResultRef = useRef<BoardDetectionResult | null>(null);
+  const lastUiSignatureRef = useRef<string>('');
+  const lastUiPushMsRef = useRef<number>(0);
+
+  const [cameraState, setCameraState] = useState<CameraServiceState>({
+    status: 'idle',
+    devices: [],
+    activeDeviceId: null,
+    activeDeviceLabel: null,
+    stream: null,
+    resolution: null,
+    error: null,
+  });
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [uiResult, setUiResult] = useState<BoardDetectionResult | null>(null);
+  const [detectorError, setDetectorError] = useState<string | null>(null);
+  const [isPaused, setIsPaused] = useState<boolean>(false);
+  const [targetFps, setTargetFps] = useState<number>(DEFAULT_DETECTION_LOOP_CONFIG.targetFps);
+  const [stabilityFrames, setStabilityFrames] = useState<number>(
+    DEFAULT_DETECTION_LOOP_CONFIG.stability.requiredConsecutiveFrames
+  );
+
+  // Clear overlay helper
+  const clearOverlay = useCallback(() => {
+    const canvas = overlayCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+  }, []);
+
+  // Initialize CameraService and DetectionController once and guarantee full cleanup on unmount
+  useEffect(() => {
+    const cameraService = new CameraService();
+    cameraServiceRef.current = cameraService;
+
+    const controller = new ArBoardDetectionController({
+      board,
+      config: {
+        targetFps: DEFAULT_DETECTION_LOOP_CONFIG.targetFps,
+        maxDetectionWidth: DEFAULT_DETECTION_LOOP_CONFIG.maxDetectionWidth,
+        enableMirrorFallback: true,
+        stability: {
+          ...DEFAULT_DETECTION_LOOP_CONFIG.stability,
+        },
+      },
+      callbacks: {
+        onResult: (result) => {
+          latestResultRef.current = result;
+
+          // Draw overlay immediately via refs without triggering React re-renders
+          const video = videoRef.current;
+          const canvas = overlayCanvasRef.current;
+          if (video && canvas) {
+            drawDetectionOverlay(canvas, video, result);
+          }
+
+          // Update React state only when semantic detection state changes or at max ~2 Hz
+          const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          const sig = buildResultUiSignature(result);
+          if (sig !== lastUiSignatureRef.current || now - lastUiPushMsRef.current >= 500) {
+            lastUiSignatureRef.current = sig;
+            lastUiPushMsRef.current = now;
+            setUiResult(result);
+            if (!result.error) {
+              setDetectorError(null);
+            }
+          }
+        },
+        onError: (msg) => {
+          setDetectorError(msg);
+        },
+      },
+    });
+    controllerRef.current = controller;
+
+    const unsubscribe = cameraService.subscribe((next) => {
+      setCameraState(next);
+      if (next.activeDeviceId) {
+        setSelectedDeviceId(next.activeDeviceId);
+      }
+
+      const video = videoRef.current;
+      if (next.status === 'active' && next.stream && video) {
+        if (video.srcObject !== next.stream) {
+          video.srcObject = next.stream;
+          void video.play().catch(() => {
+            // Autoplay may resolve once loadedmetadata fires
+          });
+        }
+        controller.start(video);
+      } else {
+        if (video && video.srcObject) {
+          video.srcObject = null;
+        }
+        controller.stop();
+        latestResultRef.current = null;
+        lastUiSignatureRef.current = '';
+        setUiResult(null);
+        clearOverlay();
+      }
+    });
+
+    // Request default camera immediately upon opening the dedicated camera screen
+    void cameraService.start();
+
+    return () => {
+      unsubscribe();
+      controller.dispose();
+      controllerRef.current = null;
+      cameraService.dispose();
+      cameraServiceRef.current = null;
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+    };
+    // Intentionally mounted once per camera session; board changes are synced below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Keep controller synced if caller changes the active board
+  useEffect(() => {
+    const controller = controllerRef.current;
+    if (!controller) return;
+    controller.setBoard(board);
+    lastUiSignatureRef.current = '';
+    latestResultRef.current = null;
+    setUiResult(null);
+    clearOverlay();
+  }, [board, clearOverlay]);
+
+  // Keep detection loop parameters synced
+  useEffect(() => {
+    controllerRef.current?.updateConfig({ targetFps });
+  }, [targetFps]);
+
+  useEffect(() => {
+    controllerRef.current?.updateConfig({
+      stability: {
+        ...DEFAULT_DETECTION_LOOP_CONFIG.stability,
+        requiredConsecutiveFrames: stabilityFrames,
+      },
+    });
+  }, [stabilityFrames]);
+
+  // Redraw overlay smoothly on container resize
+  useEffect(() => {
+    const handleResize = () => {
+      const video = videoRef.current;
+      const canvas = overlayCanvasRef.current;
+      if (video && canvas && latestResultRef.current) {
+        drawDetectionOverlay(canvas, video, latestResultRef.current);
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  const handleVideoLoadedMetadata = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      cameraServiceRef.current?.updateResolution(video.videoWidth, video.videoHeight);
+    }
+    void video.play().catch(() => {});
+  };
+
+  const handleSelectCamera = async (nextDeviceId: string) => {
+    if (!nextDeviceId || !cameraServiceRef.current) return;
+    setSelectedDeviceId(nextDeviceId);
+    setDetectorError(null);
+    controllerRef.current?.resetStability();
+    lastUiSignatureRef.current = '';
+    latestResultRef.current = null;
+    setUiResult(null);
+    clearOverlay();
+    await cameraServiceRef.current.switchCamera(nextDeviceId);
+  };
+
+  const handleRetryCamera = async () => {
+    if (!cameraServiceRef.current) return;
+    setDetectorError(null);
+    controllerRef.current?.resetStability();
+    await cameraServiceRef.current.start({
+      deviceId: selectedDeviceId || undefined,
+    });
+  };
+
+  const handleRefreshDevices = async () => {
+    await cameraServiceRef.current?.enumerateDevices();
+  };
+
+  const handleTogglePause = () => {
+    const controller = controllerRef.current;
+    if (!controller) return;
+    if (isPaused) {
+      controller.resume();
+      setIsPaused(false);
+    } else {
+      controller.pause();
+      setIsPaused(true);
+    }
+  };
+
+  const handleSafeBack = () => {
+    controllerRef.current?.dispose();
+    cameraServiceRef.current?.dispose();
+    if (videoRef.current) videoRef.current.srcObject = null;
+    onBack();
+  };
+
+  const handleSafeClose = () => {
+    controllerRef.current?.dispose();
+    cameraServiceRef.current?.dispose();
+    if (videoRef.current) videoRef.current.srcObject = null;
+    onClose();
+  };
+
+  const statusMeta = useMemo(
+    () => getCameraOrDetectionStatusMeta(cameraState, uiResult, isPaused),
+    [cameraState, uiResult, isPaused]
+  );
+
+  const matchedByCorner = useMemo(() => {
+    const map = new Map<MarkerCornerId, BoardDetectionResult['detectedMarkers'][number]>();
+    if (uiResult) {
+      for (const m of uiResult.detectedMarkers) {
+        map.set(m.corner, m);
+      }
+    }
+    return map;
+  }, [uiResult]);
+
+  const statusBorderClass =
+    statusMeta.tone === 'emerald'
+      ? 'border-emerald-700/70 bg-emerald-950/30 text-emerald-200'
+      : statusMeta.tone === 'amber'
+      ? 'border-amber-700/70 bg-amber-950/30 text-amber-200'
+      : statusMeta.tone === 'red'
+      ? 'border-red-800/70 bg-red-950/35 text-red-200'
+      : 'border-slate-800 bg-slate-950 text-slate-200';
+
+  const statusIcon =
+    statusMeta.tone === 'emerald' ? (
+      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+    ) : statusMeta.tone === 'amber' ? (
+      <Scan className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+    ) : statusMeta.tone === 'red' ? (
+      <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+    ) : (
+      <Camera className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+    );
+
+  const lockPercent = Math.round((uiResult?.stability.lockProgress ?? 0) * 100);
+  const ratioPercent = Math.round((uiResult?.stability.stabilityRatio ?? 0) * 100);
+
+  return (
+    <div
+      className="fixed inset-0 z-[75] flex flex-col bg-slate-950 text-slate-100"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="overhead-camera-title"
+    >
+      {/* Top Bar */}
+      <header className="px-5 py-3 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-4 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={handleSafeBack}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Back to Setup</span>
+          </button>
+          <div className="min-w-0">
+            <h2
+              id="overhead-camera-title"
+              className="text-sm font-bold text-slate-100 truncate flex items-center gap-2"
+            >
+              <Camera className="w-4 h-4 text-amber-500 shrink-0" />
+              <span className="truncate">Overhead Camera Check</span>
+            </h2>
+            <p className="text-[11px] text-slate-400 truncate">
+              {board.name}
+              <span className="mx-1.5" aria-hidden="true">·</span>
+              <span className="font-mono text-amber-400">{board.boardId}</span>
+              {projectName ? (
+                <>
+                  <span className="mx-1.5" aria-hidden="true">·</span>
+                  <span>{projectName}</span>
+                </>
+              ) : null}
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleSafeClose}
+          className="p-2 text-slate-400 hover:text-slate-100 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer shrink-0"
+          aria-label="Close camera screen"
+        >
+          <X className="w-5 h-5" />
+        </button>
+      </header>
+
+      {/* Main Workspace */}
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+        {/* Live Video Preview Area */}
+        <div className="relative flex-1 min-h-[320px] bg-black flex items-center justify-center overflow-hidden">
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            onLoadedMetadata={handleVideoLoadedMetadata}
+            className={`w-full h-full object-contain ${
+              cameraState.status === 'active' ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+          <canvas
+            ref={overlayCanvasRef}
+            className="absolute inset-0 w-full h-full pointer-events-none"
+          />
+
+          {/* Non-active Camera State Overlay */}
+          {cameraState.status !== 'active' && (
+            <div className="absolute inset-0 flex items-center justify-center p-6 bg-slate-950/95">
+              <div className="max-w-md w-full text-center space-y-4">
+                {cameraState.status === 'waiting-for-permission' ? (
+                  <Camera className="w-10 h-10 text-amber-500 mx-auto" />
+                ) : (
+                  <CameraOff className="w-10 h-10 text-red-400 mx-auto" />
+                )}
+                <div className="space-y-1.5">
+                  <h3 className="text-sm font-bold text-slate-100">{statusMeta.label}</h3>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    {statusMeta.detail}
+                  </p>
+                </div>
+                {cameraState.status !== 'waiting-for-permission' && (
+                  <button
+                    type="button"
+                    onClick={handleRetryCamera}
+                    className="inline-flex items-center gap-2 px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>
+                      {cameraState.status === 'permission-denied'
+                        ? 'Try Camera Again'
+                        : 'Open Camera'}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Subtle Bottom Camera Readout (only when active) */}
+          {cameraState.status === 'active' && (
+            <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-3 pointer-events-none">
+              <div className="px-2.5 py-1 bg-slate-950/85 border border-slate-800 rounded-md text-[11px] font-mono text-slate-300 tabular-nums truncate">
+                {cameraState.resolution
+                  ? `${cameraState.resolution.width} × ${cameraState.resolution.height} px`
+                  : 'Starting stream...'}
+                {uiResult ? ` · ${Math.round(uiResult.processingMs)} ms` : ''}
+                {uiResult?.orientation.isMirrored ? ' · mirrored' : ''}
+              </div>
+              <div className="px-2.5 py-1 bg-slate-950/85 border border-slate-800 rounded-md text-[11px] font-mono text-slate-300 tabular-nums">
+                {uiResult ? `${uiResult.detectedMarkers.length}/4 corners` : '0/4 corners'}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Side Panel: Controls, Status & Corner Breakdown */}
+        <aside className="w-full lg:w-[360px] bg-slate-900 border-t lg:border-t-0 lg:border-l border-slate-800 overflow-y-auto p-5 space-y-5 shrink-0">
+          {/* Primary Detection Status */}
+          <section className={`rounded-xl border p-3.5 space-y-1.5 ${statusBorderClass}`}>
+            <div className="flex items-start gap-2.5">
+              {statusIcon}
+              <div className="min-w-0">
+                <h3 className="text-xs font-bold leading-tight">{statusMeta.label}</h3>
+                <p className="text-[11px] opacity-85 mt-1 leading-relaxed">
+                  {statusMeta.detail}
+                </p>
+              </div>
+            </div>
+          </section>
+
+          {/* Stability Indicator */}
+          <section className="space-y-2 pb-4 border-b border-slate-800">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-bold text-slate-200">Detection Stability</span>
+              <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                {uiResult
+                  ? `${uiResult.stability.consecutiveValidFrames}/${uiResult.stability.requiredConsecutiveFrames} frames`
+                  : `0/${stabilityFrames} frames`}
+              </span>
+            </div>
+            <div className="h-2 bg-slate-950 rounded-full overflow-hidden border border-slate-800">
+              <div
+                className={`h-full transition-all duration-150 ${
+                  uiResult?.stability.isStable
+                    ? 'bg-emerald-500'
+                    : uiResult?.frameStatus === 'four-detected'
+                    ? 'bg-amber-400'
+                    : 'bg-slate-600'
+                }`}
+                style={{ width: `${lockPercent}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between text-[11px] text-slate-400">
+              <span className="capitalize">
+                {uiResult?.stability.stabilityState === 'holding'
+                  ? 'Holding lock (brief dropout)'
+                  : uiResult?.stability.stabilityState ?? 'Idle'}
+              </span>
+              <span className="font-mono tabular-nums">
+                Recent window: {ratioPercent}%
+              </span>
+            </div>
+          </section>
+
+          {/* Camera Selection & Controls */}
+          <section className="space-y-3 pb-4 border-b border-slate-800">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="ar-camera-select"
+                className="text-xs font-bold text-slate-200"
+              >
+                Overhead Camera
+              </label>
+              <button
+                type="button"
+                onClick={handleRefreshDevices}
+                className="text-[11px] text-slate-400 hover:text-amber-400 flex items-center gap-1 cursor-pointer"
+                title="Refresh connected cameras"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            <select
+              id="ar-camera-select"
+              value={selectedDeviceId}
+              onChange={(e) => void handleSelectCamera(e.target.value)}
+              disabled={cameraState.devices.length === 0}
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-amber-500/70 disabled:opacity-50"
+            >
+              {cameraState.devices.length === 0 ? (
+                <option value="">No cameras detected</option>
+              ) : (
+                cameraState.devices.map((d) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.label}
+                  </option>
+                ))
+              )}
+            </select>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={handleTogglePause}
+                disabled={cameraState.status !== 'active'}
+                className="flex items-center justify-center gap-1.5 py-2 px-3 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-40"
+              >
+                {isPaused ? (
+                  <>
+                    <Play className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Resume</span>
+                  </>
+                ) : (
+                  <>
+                    <Pause className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Pause</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={handleRetryCamera}
+                className="flex items-center justify-center gap-1.5 py-2 px-3 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-slate-400" />
+                <span>Reconnect</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <div className="space-y-1">
+                <label
+                  htmlFor="ar-fps-select"
+                  className="text-[11px] text-slate-400 block"
+                >
+                  Scan Rate
+                </label>
+                <select
+                  id="ar-fps-select"
+                  value={targetFps}
+                  onChange={(e) => setTargetFps(Number(e.target.value))}
+                  className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono text-slate-200"
+                >
+                  {FPS_OPTIONS.map((fps) => (
+                    <option key={fps} value={fps}>
+                      {fps} FPS
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label
+                  htmlFor="ar-stability-select"
+                  className="text-[11px] text-slate-400 block"
+                >
+                  Lock Threshold
+                </label>
+                <select
+                  id="ar-stability-select"
+                  value={stabilityFrames}
+                  onChange={(e) => setStabilityFrames(Number(e.target.value))}
+                  className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono text-slate-200"
+                >
+                  {STABILITY_OPTIONS.map((count) => (
+                    <option key={count} value={count}>
+                      {count} frames
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </section>
+
+          {/* Saved Board Corner Match Table */}
+          <section className="space-y-2.5 pb-4 border-b border-slate-800">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-bold text-slate-200">Board Corners</h3>
+              <span className="text-[10px] font-mono text-slate-400">
+                {board.dictionary}
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              {CORNER_ORDER.map((corner) => {
+                const expected = board.markers.find((m) => m.corner === corner)!;
+                const matched = matchedByCorner.get(corner);
+                return (
+                  <div
+                    key={corner}
+                    className={`px-3 py-2 rounded-lg border flex items-center justify-between gap-2 text-xs ${
+                      matched
+                        ? 'bg-emerald-950/20 border-emerald-800/50'
+                        : 'bg-slate-950 border-slate-800'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-bold text-slate-100">
+                          {corner}
+                        </span>
+                        <span className="text-[11px] text-slate-400 truncate">
+                          {expected.label}
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500 mt-0.5 tabular-nums">
+                        Expected ID #{expected.id}
+                        {matched ? ` · ${Math.round(matched.rotationDeg)}°` : ''}
+                      </div>
+                    </div>
+                    <span
+                      className={`text-[11px] font-semibold shrink-0 ${
+                        matched ? 'text-emerald-400' : 'text-slate-500'
+                      }`}
+                    >
+                      {matched ? 'Detected' : 'Missing'}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+            {uiResult?.orientation.boardRotationDeg != null && (
+              <p className="text-[11px] font-mono text-slate-400 tabular-nums">
+                Board angle: {Math.round(uiResult.orientation.boardRotationDeg)}° ·{' '}
+                {uiResult.orientation.isMirrored ? 'Mirrored view' : 'Normal view'}
+              </p>
+            )}
+          </section>
+
+          {/* Missing Marker Warning */}
+          {uiResult && uiResult.missingMarkers.length > 0 && uiResult.detectedMarkers.length > 0 && (
+            <section className="rounded-lg border border-amber-800/60 bg-amber-950/25 p-3 text-[11px] text-amber-200 space-y-1">
+              <div className="font-bold flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>Missing Markers ({uiResult.missingMarkers.length})</span>
+              </div>
+              <p className="text-amber-200/85 font-mono">
+                {uiResult.missingMarkers.map((m) => `${m.corner} (#${m.id})`).join(', ')}
+              </p>
+            </section>
+          )}
+
+          {/* Unknown Marker Warning */}
+          {uiResult && uiResult.unknownMarkers.length > 0 && (
+            <section className="rounded-lg border border-red-900/60 bg-red-950/30 p-3 text-[11px] text-red-200 space-y-1">
+              <div className="font-bold flex items-center gap-1.5">
+                <ShieldAlert className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                <span>Unknown Markers ({uiResult.unknownMarkers.length})</span>
+              </div>
+              <p className="text-red-200/85 leading-relaxed">
+                Detected IDs not belonging to <span className="font-mono">{board.boardId}</span>:{' '}
+                <span className="font-mono">
+                  {uiResult.unknownMarkers.map((m) => `#${m.id}`).join(', ')}
+                </span>
+              </p>
+            </section>
+          )}
+
+          {/* Detector Error Warning */}
+          {detectorError && (
+            <section className="rounded-lg border border-red-900/60 bg-red-950/30 p-3 text-[11px] text-red-200">
+              <div className="font-bold">Detector error</div>
+              <p className="mt-0.5 opacity-90">{detectorError}</p>
+            </section>
+          )}
+
+          {/* Last Successful Detection Timestamp */}
+          <p className="text-[11px] text-slate-500">
+            Last full 4-marker sighting:{' '}
+            <span className="font-mono text-slate-400">
+              {uiResult?.lastDetectedAt
+                ? new Date(uiResult.lastDetectedAt).toLocaleTimeString()
+                : 'None yet'}
+            </span>
+          </p>
+        </aside>
+      </div>
+    </div>
+  );
+}
