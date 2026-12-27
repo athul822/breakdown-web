@@ -218,9 +218,85 @@ function createMulberry32(seed: number): () => number {
 }
 
 /**
- * Deterministically derive `count` unique, valid ArUco marker IDs for a given
- * project ID and dictionary. Re-running with the same inputs always produces
- * the exact same IDs in the exact same order.
+ * Allocate `count` unique, valid ArUco marker IDs for a new reusable physical board
+ * in the given dictionary, strictly avoiding any IDs already present in `usedIds`.
+ *
+ * Allocation is independent of project IDs and assigns unused IDs deterministically
+ * from the dictionary pool in ascending order (minimizing accidental cross-board
+ * collisions for the same user).
+ */
+export function allocateUniqueMarkerIds(
+  dictionaryId: ArucoDictionaryId,
+  usedIds: Iterable<number>,
+  count: number = 4
+): number[] {
+  const spec = getDictionarySpec(dictionaryId);
+  if (count < 1 || count > spec.markerCount) {
+    throw new Error(
+      `Cannot allocate ${count} unique marker IDs from ${dictionaryId} (max ${spec.markerCount}).`
+    );
+  }
+
+  const taken = new Set<number>();
+  for (const id of usedIds) {
+    if (Number.isInteger(id) && id >= 0 && id < spec.markerCount) {
+      taken.add(id);
+    }
+  }
+
+  const allocated: number[] = [];
+  for (let candidate = 0; candidate < spec.markerCount && allocated.length < count; candidate++) {
+    if (!taken.has(candidate)) {
+      allocated.push(candidate);
+      taken.add(candidate);
+    }
+  }
+
+  if (allocated.length < count) {
+    throw new Error(
+      `Not enough unused marker IDs remain in ${dictionaryId}. Requested ${count}, found ${allocated.length} available out of ${spec.markerCount}.`
+    );
+  }
+
+  return allocated;
+}
+
+/**
+ * Generate a collision-free human-readable board identifier independent of any project ID.
+ */
+export function generateUniqueBoardId(existingBoardIds: Iterable<string> = []): string {
+  const existing = new Set(existingBoardIds);
+
+  const randomHex4 = () => {
+    if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+      const buf = new Uint16Array(1);
+      globalThis.crypto.getRandomValues(buf);
+      return buf[0].toString(16).toUpperCase().padStart(4, '0');
+    }
+    return Math.floor(Math.random() * 0x10000)
+      .toString(16)
+      .toUpperCase()
+      .padStart(4, '0');
+  };
+
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const candidate = `PB-AR-${randomHex4()}-${randomHex4()}`;
+    if (!existing.has(candidate)) {
+      return candidate;
+    }
+  }
+
+  // Guaranteed fallback using timestamp entropy
+  const tsHex = (Date.now() & 0xffffffff).toString(16).toUpperCase().padStart(8, '0');
+  return `PB-AR-${tsHex.slice(0, 4)}-${tsHex.slice(4, 8)}`;
+}
+
+/**
+ * Legacy Stage 1 helper: deterministically derive `count` unique, valid ArUco
+ * marker IDs from a project ID. Retained ONLY for backward compatibility tests;
+ * new physical boards must use `allocateUniqueMarkerIds` instead.
+ *
+ * @deprecated Use `allocateUniqueMarkerIds` for reusable physical registration boards.
  */
 export function deriveProjectMarkerIds(
   projectId: string,
@@ -257,8 +333,10 @@ export function deriveProjectMarkerIds(
 }
 
 /**
- * Derive a deterministic, compact human-readable registration board ID from the
- * project ID, dictionary, and marker IDs.
+ * Legacy Stage 1 helper: derive a registration board ID from a project ID.
+ * Retained ONLY for backward compatibility; new boards must use `generateUniqueBoardId`.
+ *
+ * @deprecated Use `generateUniqueBoardId` for reusable physical registration boards.
  */
 export function deriveBoardId(
   projectId: string,

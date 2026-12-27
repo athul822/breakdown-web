@@ -4,6 +4,8 @@
  */
 
 import {
+  ArRegistrationBoard,
+  BoardSurfaceFitResult,
   DrawingSurfaceGeometry,
   MarkerCornerId,
   PaperOrientation,
@@ -41,14 +43,37 @@ export const A4_INTEGRATED_USABLE_AREA_MM: Readonly<{
   heightMm: 235, // y: 29..264 mm (leaves 12 mm above verification ruler at y=276)
 };
 
-export const REGISTRATION_SHEET_VERSION = '1.0';
+export const REGISTRATION_SHEET_VERSION = '1.1';
 export const DEFAULT_MARKER_OUTER_SIZE_MM = 32;
 export const DEFAULT_MARKER_QUIET_ZONE_MM = 6;
 export const DEFAULT_MARKER_GAP_FROM_SURFACE_MM = 8;
 
 /**
+ * Recommended pure-white quiet zone width (mm) around each black marker border.
+ * Keeps at least `DEFAULT_MARKER_QUIET_ZONE_MM` or ~18% of the marker side length.
+ */
+export function computeBoardQuietZoneMm(markerOuterSizeMm: number): number {
+  return roundMm(Math.max(DEFAULT_MARKER_QUIET_ZONE_MM, Math.ceil(markerOuterSizeMm * 0.18)));
+}
+
+/**
+ * Recommended physical gap (mm) between the drawing paper edge and each marker's
+ * inner black border — always at least as wide as the quiet zone so paper never
+ * encroaches on the detector margin.
+ */
+export function computeBoardGapMm(
+  quietZoneMm: number,
+  requestedGapMm?: number
+): number {
+  return roundMm(Math.max(requestedGapMm ?? DEFAULT_MARKER_GAP_FROM_SURFACE_MM, quietZoneMm));
+}
+
+/**
  * Standard drawing paper presets with exact physical dimensions in millimetres
  * (stored in portrait orientation; swapped automatically when landscape is selected).
+ *
+ * Fit notes are strictly based on true 1:1 physical dimensions inside the A4 usable
+ * print area (190 × 235 mm) with NO silent scaling.
  */
 export const PAPER_SIZE_PRESETS: readonly PaperSizePreset[] = [
   {
@@ -56,35 +81,40 @@ export const PAPER_SIZE_PRESETS: readonly PaperSizePreset[] = [
     name: 'A6',
     widthMm: 105,
     heightMm: 148,
-    description: 'Fits on a single 1:1 A4 integrated registration frame.',
+    description:
+      '105 × 148 mm. Portrait fits 1:1 on A4 only with compact markers (≤ 28 mm); default 32 mm or landscape uses detachable tabs.',
   },
   {
     id: 'A5',
     name: 'A5',
     widthMm: 148,
     heightMm: 210,
-    description: 'Exceeds single A4 frame; uses 1:1 detachable corner tabs.',
+    description:
+      '148 × 210 mm. Exceeds single A4 frame; uses 1:1 detachable corner tabs.',
   },
   {
     id: 'A4',
     name: 'A4',
     widthMm: 210,
     heightMm: 297,
-    description: 'Full A4 drawing paper; requires 1:1 detachable corner tabs.',
+    description:
+      '210 × 297 mm. Full A4 drawing paper; requires 1:1 detachable corner tabs.',
   },
   {
     id: 'LETTER',
     name: 'US Letter',
     widthMm: 215.9,
     heightMm: 279.4,
-    description: 'Standard North American letter; requires detachable corner tabs.',
+    description:
+      '215.9 × 279.4 mm. Standard North American letter; requires detachable corner tabs.',
   },
   {
     id: 'A3',
     name: 'A3',
     widthMm: 297,
     heightMm: 420,
-    description: 'Large drawing sheet; requires detachable corner tabs.',
+    description:
+      '297 × 420 mm. Large drawing sheet; requires detachable corner tabs.',
   },
 ];
 
@@ -315,6 +345,90 @@ export function computeBoardGeometry(params: {
       horizontalCenterSpanMm,
       verticalCenterSpanMm,
       diagonalCenterSpanMm,
+    },
+  };
+}
+
+/**
+ * Compute the safe rectangular clear interior strictly inside all four ArUco
+ * markers AND their mandatory pure-white quiet zones.
+ */
+export function computeBoardInteriorClearArea(
+  board: Pick<ArRegistrationBoard, 'markers'>
+): {
+  xMm: number;
+  yMm: number;
+  widthMm: number;
+  heightMm: number;
+} {
+  const [tl, tr, br, bl] = board.markers;
+  const leftX = roundMm(
+    Math.max(
+      tl.topLeftMm.xMm + tl.outerSizeMm + tl.quietZoneMm,
+      bl.topLeftMm.xMm + bl.outerSizeMm + bl.quietZoneMm
+    )
+  );
+  const rightX = roundMm(
+    Math.min(
+      tr.topLeftMm.xMm - tr.quietZoneMm,
+      br.topLeftMm.xMm - br.quietZoneMm
+    )
+  );
+  const topY = roundMm(
+    Math.max(
+      tl.topLeftMm.yMm + tl.outerSizeMm + tl.quietZoneMm,
+      tr.topLeftMm.yMm + tr.outerSizeMm + tr.quietZoneMm
+    )
+  );
+  const bottomY = roundMm(
+    Math.min(
+      bl.topLeftMm.yMm - bl.quietZoneMm,
+      br.topLeftMm.yMm - br.quietZoneMm
+    )
+  );
+
+  return {
+    xMm: leftX,
+    yMm: topY,
+    widthMm: roundMm(Math.max(0, rightX - leftX)),
+    heightMm: roundMm(Math.max(0, bottomY - topY)),
+  };
+}
+
+/**
+ * Position a project's drawing paper centered inside an existing reusable physical
+ * board and verify whether it fits strictly inside all four markers and their quiet zones.
+ */
+export function computeSurfacePlacementOnBoard(
+  board: Pick<ArRegistrationBoard, 'markers'>,
+  presetId: PaperSizePresetId,
+  orientation: PaperOrientation,
+  customSizeMm?: Size2DMm
+): BoardSurfaceFitResult {
+  const paper = resolvePaperDimensions(presetId, orientation, customSizeMm);
+  const clearAreaMm = computeBoardInteriorClearArea(board);
+
+  const overflowWidthMm = roundMm(Math.max(0, paper.widthMm - clearAreaMm.widthMm));
+  const overflowHeightMm = roundMm(Math.max(0, paper.heightMm - clearAreaMm.heightMm));
+  const fitsInsideBoard = overflowWidthMm <= 1e-4 && overflowHeightMm <= 1e-4;
+
+  const positionMm: Point2DMm = {
+    xMm: roundMm(clearAreaMm.xMm + (clearAreaMm.widthMm - paper.widthMm) / 2),
+    yMm: roundMm(clearAreaMm.yMm + (clearAreaMm.heightMm - paper.heightMm) / 2),
+  };
+
+  return {
+    fitsInsideBoard,
+    clearAreaMm,
+    overflowWidthMm,
+    overflowHeightMm,
+    drawingSurface: {
+      presetId,
+      name: paper.name,
+      orientation,
+      widthMm: paper.widthMm,
+      heightMm: paper.heightMm,
+      positionMm,
     },
   };
 }

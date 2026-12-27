@@ -16,6 +16,7 @@ import ProjectManager from '../components/ProjectManager';
 import TraceMode, { TraceSetup } from '../components/TraceMode';
 import AdvancedArSetupModal from '../components/ar/AdvancedArSetupModal';
 import { BreakdownProject } from '../types/project';
+import { ArRegistrationBoard } from '../ar/types';
 
 import { loadImage, resizeImageToCanvas, compressBase64Image, LAB, rgbToLab, hexToRgb, labToRgb, rgbToHex } from '../utils/image';
 import { renderHighResBreakdownCanvas } from '../utils/kmeans';
@@ -54,7 +55,10 @@ import {
   subscribeToUserPalettes,
   saveProjectToFirestore,
   deleteProjectFromFirestore,
-  subscribeToUserProjects
+  subscribeToUserProjects,
+  saveArBoardToFirestore,
+  deleteArBoardFromFirestore,
+  subscribeToUserArBoards
 } from '../lib/firebase';
 
 // Pre-defined high-quality demo references
@@ -111,6 +115,7 @@ export default function Home() {
 
   // Breakdown Projects States
   const [projects, setProjects] = useState<BreakdownProject[]>([]);
+  const [arBoards, setArBoards] = useState<ArRegistrationBoard[]>([]);
   const [showHomeProjectManager, setShowHomeProjectManager] = useState<boolean>(false);
   const [activeProject, setActiveProject] = useState<BreakdownProject | null>(null);
   const [showAdvancedArSetup, setShowAdvancedArSetup] = useState<boolean>(false);
@@ -156,6 +161,22 @@ export default function Home() {
         } catch (err) {
           console.error('Failed to sync local projects to Firestore:', err);
         }
+
+        try {
+          const savedBoards = localStorage.getItem('paint_breakdown_ar_boards');
+          if (savedBoards) {
+            const localBoards: ArRegistrationBoard[] = JSON.parse(savedBoards);
+            if (localBoards.length > 0) {
+              console.log('Syncing local AR boards to Firestore for logged-in user:', u.uid);
+              for (const b of localBoards) {
+                await saveArBoardToFirestore(u.uid, b);
+              }
+              localStorage.removeItem('paint_breakdown_ar_boards');
+            }
+          }
+        } catch (err) {
+          console.error('Failed to sync local AR boards to Firestore:', err);
+        }
       } else {
         // Logged out: load from localStorage
         try {
@@ -170,6 +191,13 @@ export default function Home() {
           setProjects(savedProjects ? JSON.parse(savedProjects) : []);
         } catch {
           setProjects([]);
+        }
+
+        try {
+          const savedBoards = localStorage.getItem('paint_breakdown_ar_boards');
+          setArBoards(savedBoards ? JSON.parse(savedBoards) : []);
+        } catch {
+          setArBoards([]);
         }
       }
     });
@@ -194,6 +222,15 @@ export default function Home() {
     return () => unsubscribeProjects();
   }, [user]);
 
+  // Real-time subscribe to user's reusable AR boards if logged in
+  useEffect(() => {
+    if (!user) return;
+    const unsubscribeBoards = subscribeToUserArBoards(user.uid, (boards) => {
+      setArBoards(boards);
+    });
+    return () => unsubscribeBoards();
+  }, [user]);
+
   // Sync custom palettes to localStorage ONLY if NOT logged in
   useEffect(() => {
     if (!user && customPalettes.length > 0) {
@@ -215,6 +252,17 @@ export default function Home() {
       }
     }
   }, [projects, user]);
+
+  // Sync reusable AR boards to localStorage ONLY if NOT logged in
+  useEffect(() => {
+    if (!user) {
+      try {
+        localStorage.setItem('paint_breakdown_ar_boards', JSON.stringify(arBoards));
+      } catch (err) {
+        console.warn('Failed to save AR boards to localStorage:', err);
+      }
+    }
+  }, [arBoards, user]);
 
   // Handle addition, modification, or deletion of custom palettes
   const handlePalettesChange = async (updated: UnifiedPalette[]) => {
@@ -289,6 +337,42 @@ export default function Home() {
         await saveProjectToFirestore(user.uid, project);
       } catch (err) {
         console.error('Failed to save Advanced AR registration to Firestore:', err);
+        throw err;
+      }
+    }
+  };
+
+  // Save a reusable physical AR registration board (local or Firestore)
+  const handleSaveArBoard = async (board: ArRegistrationBoard) => {
+    setArBoards((prev) => {
+      const idx = prev.findIndex((b) => b.boardId === board.boardId);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = board;
+        return next;
+      }
+      return [...prev, board];
+    });
+
+    if (user) {
+      try {
+        await saveArBoardToFirestore(user.uid, board);
+      } catch (err) {
+        console.error('Failed to save AR board to Firestore:', err);
+        throw err;
+      }
+    }
+  };
+
+  // Delete a reusable physical AR registration board (local or Firestore)
+  const handleDeleteArBoard = async (boardId: string) => {
+    setArBoards((prev) => prev.filter((b) => b.boardId !== boardId));
+
+    if (user) {
+      try {
+        await deleteArBoardFromFirestore(user.uid, boardId);
+      } catch (err) {
+        console.error('Failed to delete AR board from Firestore:', err);
         throw err;
       }
     }
@@ -1606,6 +1690,8 @@ export default function Home() {
       {showAdvancedArSetup && (
         <AdvancedArSetupModal
           project={arTargetProject}
+          allProjects={projects}
+          boards={arBoards}
           currentStudioState={{
             originalImage,
             mode,
@@ -1616,6 +1702,8 @@ export default function Home() {
             selectedPaletteId,
           }}
           isCloudSynced={!!user}
+          onSaveBoard={handleSaveArBoard}
+          onDeleteBoard={handleDeleteArBoard}
           onSaveProject={handleSaveArProject}
           onClose={() => setShowAdvancedArSetup(false)}
         />

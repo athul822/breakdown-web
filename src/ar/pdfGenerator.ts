@@ -12,8 +12,13 @@ import {
   roundMm,
 } from './geometry';
 import { generateMarkerMatrix, getDictionarySpec } from './markerService';
-import { ArRegistrationConfig, MarkerCornerId, RegistrationMarker } from './types';
-import { validateRegistrationConfig } from './validation';
+import {
+  ArRegistrationBoard,
+  ArRegistrationConfig,
+  MarkerCornerId,
+  RegistrationMarker,
+} from './types';
+import { validateBoard, validateRegistrationConfig } from './validation';
 
 export interface PdfGenerationResult {
   doc: jsPDF;
@@ -292,9 +297,12 @@ function renderIntegratedFramePage1(doc: jsPDF, config: ArRegistrationConfig): v
     A4_PRINT_MARGIN_MM,
     287
   );
-  doc.text(`Project: ${config.projectId}`, A4_SHEET_MM.widthMm - A4_PRINT_MARGIN_MM, 287, {
-    align: 'right',
-  });
+  doc.text(
+    config.projectId ? `Legacy Project: ${config.projectId}` : 'Reusable Physical Board',
+    A4_SHEET_MM.widthMm - A4_PRINT_MARGIN_MM,
+    287,
+    { align: 'right' }
+  );
 }
 
 /**
@@ -506,9 +514,12 @@ function renderDetachableTabsPage1(doc: jsPDF, config: ArRegistrationConfig): vo
     margin,
     285
   );
-  doc.text(`Project: ${config.projectId}`, A4_SHEET_MM.widthMm - margin, 285, {
-    align: 'right',
-  });
+  doc.text(
+    config.projectId ? `Legacy Project: ${config.projectId}` : 'Reusable Physical Board',
+    A4_SHEET_MM.widthMm - margin,
+    285,
+    { align: 'right' }
+  );
 }
 
 /**
@@ -664,7 +675,12 @@ function renderAssemblyAndSpecsPage2(doc: jsPDF, config: ArRegistrationConfig): 
   curY += 5;
 
   const specRows: Array<[string, string, string, string]> = [
-    ['Project ID', config.projectId, 'Board ID', config.boardId],
+    [
+      config.projectId ? 'Legacy Project' : 'Board Scope',
+      config.projectId || 'Reusable across projects',
+      'Board ID',
+      config.boardId,
+    ],
     ['Dictionary', spec.displayName, 'Sheet Version', `v${config.sheetVersion}`],
     [
       'Drawing Surface',
@@ -775,7 +791,7 @@ function renderAssemblyAndSpecsPage2(doc: jsPDF, config: ArRegistrationConfig): 
       ? '5. Secure your drawing paper inside the dashed placement box using low-tack tape or clips kept outside the marker quiet zones.'
       : `5. Lay your drawing paper flat on a rigid backing board. Align each tab's ● corner mark to its matching paper corner (${config.markerOffsetFromSurfaceMm} mm gap) and tape tabs flat to the backing board.`,
     `6. Check frame squareness with a ruler: both diagonals (TL↔BR and TR↔BL center-to-center) must measure ${config.verificationDistancesMm.diagonalCenterSpanMm} mm.`,
-    '7. Keep this project sheet safe. Reopening this project in Paint Breakdown will always keep these exact marker IDs and Board ID.',
+    '7. Keep this printed sheet flat and safe. This physical board and its four marker IDs can be reused across multiple painting projects.',
   ];
 
   doc.setFont('helvetica', 'normal');
@@ -866,8 +882,120 @@ export function generateRegistrationPdfDocument(
 }
 
 /**
+ * Adapt a reusable `ArRegistrationBoard` into the internal printable layout shape.
+ * Produces identical physical board geometry, marker IDs, and reference frame
+ * regardless of which project is currently open.
+ */
+function boardToPrintableConfig(board: ArRegistrationBoard): ArRegistrationConfig {
+  return {
+    schemaVersion: 1,
+    sheetVersion: board.sheetVersion,
+    projectId: '',
+    boardId: board.boardId,
+    dictionary: board.dictionary,
+    layoutMode: board.layoutMode,
+    markerOuterSizeMm: board.markerOuterSizeMm,
+    quietZoneMm: board.quietZoneMm,
+    markerOffsetFromSurfaceMm: board.markerOffsetFromSurfaceMm,
+    coordinateSystem: board.coordinateSystem,
+    boardBoundsMm: board.boardBoundsMm,
+    verificationDistancesMm: board.verificationDistancesMm,
+    drawingSurface: board.referenceSurfaceMm,
+    markers: board.markers,
+    createdAt: board.createdAt,
+    updatedAt: board.updatedAt,
+  };
+}
+
+/**
+ * Generate a safe, clean filename for a reusable registration board PDF.
+ */
+export function buildBoardPdfFilename(board: ArRegistrationBoard): string {
+  const safeBoard = board.boardId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const safePaper = board.referenceSurfaceMm.presetId.toLowerCase();
+  return `paint-breakdown-ar-board-${safeBoard}-${safePaper}-${board.layoutMode}.pdf`;
+}
+
+/**
+ * Generate the print-ready exact-millimetre A4 PDF for a reusable physical board.
+ * Reprinting the same board always produces identical marker patterns, IDs,
+ * coordinates, and dimensions.
+ */
+export function generateBoardPdfDocument(
+  board: ArRegistrationBoard
+): PdfGenerationResult {
+  const validation = validateBoard(board);
+  if (!validation.valid) {
+    throw new Error(
+      `Cannot generate board PDF: ${validation.errors.map((e) => e.message).join(' ')}`
+    );
+  }
+
+  const printable = boardToPrintableConfig(board);
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: [A4_SHEET_MM.widthMm, A4_SHEET_MM.heightMm],
+    compress: true,
+  });
+
+  doc.setProperties({
+    title: `Paint Breakdown AR Board — ${board.name} (${board.boardId})`,
+    subject: `ArUco ${board.dictionary} reusable registration board (${board.layoutMode})`,
+    creator: 'Paint Breakdown',
+  });
+
+  // Ensure deterministic PDF metadata timestamp when reprinting the same board
+  const creationDate = new Date(board.createdAt);
+  if (!Number.isNaN(creationDate.getTime())) {
+    doc.setCreationDate(creationDate);
+  }
+
+  if (printable.layoutMode === 'integrated-frame') {
+    renderIntegratedFramePage1(doc, printable);
+  } else {
+    renderDetachableTabsPage1(doc, printable);
+  }
+
+  renderAssemblyAndSpecsPage2(doc, printable);
+
+  const pageWidthMm = roundMm(doc.internal.pageSize.getWidth());
+  const pageHeightMm = roundMm(doc.internal.pageSize.getHeight());
+
+  return {
+    doc,
+    filename: buildBoardPdfFilename(board),
+    pageCount: doc.getNumberOfPages(),
+    pageWidthMm,
+    pageHeightMm,
+    layoutMode: board.layoutMode,
+  };
+}
+
+/**
+ * Generate and download the printable A4 PDF for a reusable physical registration board.
+ */
+export function downloadBoardPdf(board: ArRegistrationBoard): PdfDownloadResult {
+  try {
+    const result = generateBoardPdfDocument(board);
+    result.doc.save(result.filename);
+    return {
+      ok: true,
+      filename: result.filename,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      error:
+        err?.message ||
+        'Could not generate the printable A4 PDF. Please check board dimensions and try again.',
+    };
+  }
+}
+
+/**
  * Generate and download the printable A4 registration sheet PDF in the browser
- * with graceful error handling.
+ * for a legacy Stage 1 `ArRegistrationConfig` with graceful error handling.
  */
 export function downloadRegistrationPdf(
   config: ArRegistrationConfig

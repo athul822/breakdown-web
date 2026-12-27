@@ -11,23 +11,33 @@ import {
   AlertTriangle,
   Check,
   Printer,
-  Ruler,
+  Plus,
+  Layers,
   FolderPlus,
+  ArrowRightLeft,
+  Archive,
 } from 'lucide-react';
 import {
   PAPER_SIZE_PRESETS,
   canFitIntegratedOnA4,
   computeBoardBounds,
+  computeBoardGapMm,
+  computeBoardInteriorClearArea,
+  computeBoardQuietZoneMm,
+  computeSurfacePlacementOnBoard,
+  createProjectCalibration,
+  createRegistrationBoard,
+  downloadBoardPdf,
   downloadRegistrationPdf,
-  ensureProjectRegistration,
   listSupportedDictionaries,
+  migrateLegacyRegistrationToBoardAndCalibration,
   resolvePaperDimensions,
-  updateRegistrationGeometry,
-  validateRegistrationConfig,
   DEFAULT_ARUCO_DICTIONARY,
   DEFAULT_MARKER_OUTER_SIZE_MM,
 } from '../../ar';
 import {
+  ArProjectCalibration,
+  ArRegistrationBoard,
   ArRegistrationConfig,
   ArucoDictionaryId,
   PaperOrientation,
@@ -39,8 +49,12 @@ import { StudioMode } from '../Toolbar';
 import RegistrationBoardPreview, { PreviewMode } from './RegistrationBoardPreview';
 
 interface AdvancedArSetupModalProps {
-  /** Project being configured (null if user opened from unsaved studio session). */
+  /** Project being calibrated (null if opened from an unsaved studio session). */
   project: BreakdownProject | null;
+  /** All saved projects (used to avoid colliding with legacy project marker IDs and show board reuse counts). */
+  allProjects: BreakdownProject[];
+  /** Reusable physical AR registration boards in the user's library. */
+  boards: ArRegistrationBoard[];
   /** Used when creating a new project directly from an unsaved studio session. */
   currentStudioState: {
     originalImage: string | null;
@@ -52,46 +66,81 @@ interface AdvancedArSetupModalProps {
     selectedPaletteId: string;
   };
   isCloudSynced: boolean;
+  onSaveBoard: (board: ArRegistrationBoard) => Promise<void>;
+  onDeleteBoard: (boardId: string) => Promise<void>;
   onSaveProject: (project: BreakdownProject) => Promise<void>;
   onClose: () => void;
 }
 
 export default function AdvancedArSetupModal({
   project,
+  allProjects,
+  boards,
   currentStudioState,
   isCloudSynced,
+  onSaveBoard,
   onSaveProject,
   onClose,
 }: AdvancedArSetupModalProps) {
   const dictionaries = useMemo(() => listSupportedDictionaries(), []);
 
   const [workingProject, setWorkingProject] = useState<BreakdownProject | null>(project);
-  const existingConfig = workingProject?.arRegistration ?? null;
 
-  // Draft setup state (for initial generation OR geometry updates that preserve marker IDs)
-  const [dictionary, setDictionary] = useState<ArucoDictionaryId>(
-    existingConfig?.dictionary ?? DEFAULT_ARUCO_DICTIONARY
+  const savedCalibration: ArProjectCalibration | null = workingProject?.arCalibration ?? null;
+  const legacyRegistration: ArRegistrationConfig | null =
+    workingProject?.arRegistration ?? null;
+
+  // Which reusable board is currently selected in the UI (may differ from savedCalibration.boardId until confirmed/saved)
+  const [selectedBoardId, setSelectedBoardId] = useState<string | null>(() => {
+    if (project?.arCalibration?.boardId) return project.arCalibration.boardId;
+    if (project?.arRegistration?.boardId) {
+      const migrated = boards.find((b) => b.boardId === project.arRegistration?.boardId);
+      if (migrated) return migrated.boardId;
+    }
+    return boards[0]?.boardId ?? null;
+  });
+
+  // Explicit guard when switching a project that already references a different board
+  const [pendingSwitchBoardId, setPendingSwitchBoardId] = useState<string | null>(null);
+
+  // Board Library: Create New Board form toggle & fields
+  const [showCreateBoard, setShowCreateBoard] = useState<boolean>(false);
+  const [newBoardName, setNewBoardName] = useState<string>(
+    () => `Studio Board #${boards.length + 1}`
   );
-  const [paperPresetId, setPaperPresetId] = useState<PaperSizePresetId>(
-    existingConfig?.drawingSurface.presetId ?? 'A4'
+  const [newBoardDictionary, setNewBoardDictionary] = useState<ArucoDictionaryId>(
+    DEFAULT_ARUCO_DICTIONARY
   );
-  const [orientation, setOrientation] = useState<PaperOrientation>(
-    existingConfig?.drawingSurface.orientation ?? 'portrait'
+  const [newBoardPaperPreset, setNewBoardPaperPreset] = useState<PaperSizePresetId>('A4');
+  const [newBoardOrientation, setNewBoardOrientation] =
+    useState<PaperOrientation>('portrait');
+  const [newBoardCustomW, setNewBoardCustomW] = useState<string>('210');
+  const [newBoardCustomH, setNewBoardCustomH] = useState<string>('297');
+  const [newBoardMarkerSize, setNewBoardMarkerSize] = useState<number>(
+    DEFAULT_MARKER_OUTER_SIZE_MM
   );
-  const [customWidthMm, setCustomWidthMm] = useState<string>(
-    String(existingConfig?.drawingSurface.widthMm ?? 210)
+  const [newBoardLayoutMode, setNewBoardLayoutMode] =
+    useState<RegistrationLayoutMode>('detachable-tabs');
+
+  // Project-specific calibration form fields (paper placed inside the selected physical board)
+  const initialSurface =
+    project?.arCalibration?.drawingSurface ??
+    project?.arRegistration?.drawingSurface ??
+    null;
+  const [calPaperPreset, setCalPaperPreset] = useState<PaperSizePresetId>(
+    initialSurface?.presetId ?? 'A4'
   );
-  const [customHeightMm, setCustomHeightMm] = useState<string>(
-    String(existingConfig?.drawingSurface.heightMm ?? 297)
+  const [calOrientation, setCalOrientation] = useState<PaperOrientation>(
+    initialSurface?.orientation ?? 'portrait'
   );
-  const [markerOuterSizeMm, setMarkerOuterSizeMm] = useState<number>(
-    existingConfig?.markerOuterSizeMm ?? DEFAULT_MARKER_OUTER_SIZE_MM
+  const [calCustomW, setCalCustomW] = useState<string>(
+    String(initialSurface?.widthMm ?? 210)
   );
-  const [requestedLayout, setRequestedLayout] = useState<RegistrationLayoutMode>(
-    existingConfig?.layoutMode ?? 'detachable-tabs'
+  const [calCustomH, setCalCustomH] = useState<string>(
+    String(initialSurface?.heightMm ?? 297)
   );
 
-  // Project creation name when opened from an unsaved studio session
+  // New project name when saving calibration from an unsaved studio session
   const [newProjectName, setNewProjectName] = useState<string>(() => {
     const dateStr = new Date().toLocaleDateString(undefined, {
       month: 'short',
@@ -111,34 +160,77 @@ export default function AdvancedArSetupModal({
   // Sync if caller switches target project while open
   useEffect(() => {
     setWorkingProject(project);
-    const reg = project?.arRegistration;
-    if (reg) {
-      setDictionary(reg.dictionary);
-      setPaperPresetId(reg.drawingSurface.presetId);
-      setOrientation(reg.drawingSurface.orientation);
-      setCustomWidthMm(String(reg.drawingSurface.widthMm));
-      setCustomHeightMm(String(reg.drawingSurface.heightMm));
-      setMarkerOuterSizeMm(reg.markerOuterSizeMm);
-      setRequestedLayout(reg.layoutMode);
+    setPendingSwitchBoardId(null);
+    if (project?.arCalibration?.boardId) {
+      setSelectedBoardId(project.arCalibration.boardId);
+      setCalPaperPreset(project.arCalibration.drawingSurface.presetId);
+      setCalOrientation(project.arCalibration.drawingSurface.orientation);
+      setCalCustomW(String(project.arCalibration.drawingSurface.widthMm));
+      setCalCustomH(String(project.arCalibration.drawingSurface.heightMm));
+    } else if (project?.arRegistration) {
+      const migrated = boards.find((b) => b.boardId === project.arRegistration?.boardId);
+      setSelectedBoardId(migrated ? migrated.boardId : null);
+      setCalPaperPreset(project.arRegistration.drawingSurface.presetId);
+      setCalOrientation(project.arRegistration.drawingSurface.orientation);
+      setCalCustomW(String(project.arRegistration.drawingSurface.widthMm));
+      setCalCustomH(String(project.arRegistration.drawingSurface.heightMm));
     }
   }, [project]);
 
-  // Live check whether current draft dimensions fit 1:1 inside a single A4 page
-  const draftFitInfo = useMemo(() => {
-    const w = parseFloat(customWidthMm);
-    const h = parseFloat(customHeightMm);
+  // All legacy registrations across user projects (for collision avoidance when creating new boards)
+  const legacyRegistrations = useMemo(
+    () =>
+      allProjects
+        .map((p) => p.arRegistration)
+        .filter((r): r is ArRegistrationConfig => Boolean(r)),
+    [allProjects]
+  );
+
+  // Count how many projects currently reference each board
+  const boardUsageCount = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const p of allProjects) {
+      const bid = p.arCalibration?.boardId ?? p.arRegistration?.boardId;
+      if (bid) {
+        counts[bid] = (counts[bid] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [allProjects]);
+
+  const selectedBoard: ArRegistrationBoard | null = useMemo(
+    () => boards.find((b) => b.boardId === selectedBoardId) ?? null,
+    [boards, selectedBoardId]
+  );
+
+  const legacyBoardAlreadyImported = useMemo(
+    () =>
+      legacyRegistration
+        ? boards.some((b) => b.boardId === legacyRegistration.boardId)
+        : false,
+    [legacyRegistration, boards]
+  );
+
+  // Preview fit of the "Create New Board" draft on A4
+  const newBoardFitInfo = useMemo(() => {
+    const w = parseFloat(newBoardCustomW);
+    const h = parseFloat(newBoardCustomH);
     const customSizeMm =
-      paperPresetId === 'CUSTOM' && Number.isFinite(w) && Number.isFinite(h)
+      newBoardPaperPreset === 'CUSTOM' && Number.isFinite(w) && Number.isFinite(h)
         ? { widthMm: w, heightMm: h }
         : undefined;
     try {
-      const paper = resolvePaperDimensions(paperPresetId, orientation, customSizeMm);
-      const quietZone = Math.max(6, Math.ceil(markerOuterSizeMm * 0.18));
-      const gap = Math.max(8, quietZone);
+      const paper = resolvePaperDimensions(
+        newBoardPaperPreset,
+        newBoardOrientation,
+        customSizeMm
+      );
+      const quietZone = computeBoardQuietZoneMm(newBoardMarkerSize);
+      const gap = computeBoardGapMm(quietZone);
       const bounds = computeBoardBounds(
         paper.widthMm,
         paper.heightMm,
-        markerOuterSizeMm,
+        newBoardMarkerSize,
         quietZone,
         gap
       );
@@ -152,60 +244,207 @@ export default function AdvancedArSetupModal({
     } catch {
       return null;
     }
-  }, [paperPresetId, orientation, customWidthMm, customHeightMm, markerOuterSizeMm]);
+  }, [
+    newBoardPaperPreset,
+    newBoardOrientation,
+    newBoardCustomW,
+    newBoardCustomH,
+    newBoardMarkerSize,
+  ]);
 
-  // Auto-switch away from integrated-frame when paper size exceeds A4
+  // Auto-switch new board away from integrated-frame if exact mm bounds exceed A4
   useEffect(() => {
-    if (draftFitInfo && !draftFitInfo.fitsIntegratedA4 && requestedLayout === 'integrated-frame') {
-      setRequestedLayout('detachable-tabs');
+    if (
+      newBoardFitInfo &&
+      !newBoardFitInfo.fitsIntegratedA4 &&
+      newBoardLayoutMode === 'integrated-frame'
+    ) {
+      setNewBoardLayoutMode('detachable-tabs');
     }
-  }, [draftFitInfo, requestedLayout]);
+  }, [newBoardFitInfo, newBoardLayoutMode]);
 
-  const activeConfig: ArRegistrationConfig | null = workingProject?.arRegistration ?? null;
-  const activeValidation = useMemo(
-    () => (activeConfig ? validateRegistrationConfig(activeConfig) : null),
-    [activeConfig]
+  // Live placement check of project's chosen drawing paper inside the selected physical board
+  const calibrationFit = useMemo(() => {
+    if (!selectedBoard) return null;
+    const w = parseFloat(calCustomW);
+    const h = parseFloat(calCustomH);
+    const customSizeMm =
+      calPaperPreset === 'CUSTOM' && Number.isFinite(w) && Number.isFinite(h)
+        ? { widthMm: w, heightMm: h }
+        : undefined;
+    try {
+      return computeSurfacePlacementOnBoard(
+        selectedBoard,
+        calPaperPreset,
+        calOrientation,
+        customSizeMm
+      );
+    } catch {
+      return null;
+    }
+  }, [selectedBoard, calPaperPreset, calOrientation, calCustomW, calCustomH]);
+
+  const selectedBoardClearArea = useMemo(
+    () => (selectedBoard ? computeBoardInteriorClearArea(selectedBoard) : null),
+    [selectedBoard]
   );
 
-  // Detect whether draft geometry differs from the saved registration config
-  const hasGeometryChanges = useMemo(() => {
-    if (!activeConfig) return false;
-    const cw = parseFloat(customWidthMm);
-    const ch = parseFloat(customHeightMm);
-    if (paperPresetId !== activeConfig.drawingSurface.presetId) return true;
-    if (paperPresetId !== 'CUSTOM' && orientation !== activeConfig.drawingSurface.orientation) {
-      return true;
-    }
-    if (
-      paperPresetId === 'CUSTOM' &&
-      (Math.abs(cw - activeConfig.drawingSurface.widthMm) > 0.01 ||
-        Math.abs(ch - activeConfig.drawingSurface.heightMm) > 0.01)
-    ) {
-      return true;
-    }
-    if (Math.abs(markerOuterSizeMm - activeConfig.markerOuterSizeMm) > 0.01) return true;
-    if (requestedLayout !== activeConfig.layoutMode) return true;
-    return false;
-  }, [activeConfig, paperPresetId, orientation, customWidthMm, customHeightMm, markerOuterSizeMm, requestedLayout]);
+  const isSwitchingSavedBoard = Boolean(
+    savedCalibration &&
+      selectedBoard &&
+      savedCalibration.boardId !== selectedBoard.boardId
+  );
 
-  const parseCustomSize = () => {
-    if (paperPresetId !== 'CUSTOM') return undefined;
-    const w = parseFloat(customWidthMm);
-    const h = parseFloat(customHeightMm);
-    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 40 || h < 40 || w > 1500 || h > 1500) {
-      throw new Error('Custom paper width and height must be numbers between 40 mm and 1500 mm.');
+  // Select a board from the library without silently overwriting an existing project reference
+  const handleSelectBoard = (boardId: string) => {
+    setStatusMessage(null);
+    if (savedCalibration && savedCalibration.boardId !== boardId) {
+      setPendingSwitchBoardId(boardId);
+      return;
     }
-    return { widthMm: w, heightMm: h };
+    setPendingSwitchBoardId(null);
+    setSelectedBoardId(boardId);
+    setShowCreateBoard(false);
   };
 
-  // Step 1–4: Enable Advanced AR for the project (creating the project first if unsaved)
-  const handleEnableAdvancedAr = async () => {
+  const confirmSwitchBoard = () => {
+    if (!pendingSwitchBoardId) return;
+    setSelectedBoardId(pendingSwitchBoardId);
+    setPendingSwitchBoardId(null);
+    setShowCreateBoard(false);
+    setStatusMessage({
+      type: 'success',
+      text: 'Board selection updated in editor. Click "Save Project Calibration" to apply this change to the project.',
+    });
+  };
+
+  // Create a new reusable physical board (independent of any project ID)
+  const handleCreateBoard = async () => {
     setStatusMessage(null);
     setIsSaving(true);
     try {
-      const customSizeMm = parseCustomSize();
-      const now = new Date().toISOString();
+      const trimmedName = newBoardName.trim();
+      if (!trimmedName) {
+        throw new Error('Please enter a name for the new physical board.');
+      }
+      let customSizeMm;
+      if (newBoardPaperPreset === 'CUSTOM') {
+        const w = parseFloat(newBoardCustomW);
+        const h = parseFloat(newBoardCustomH);
+        if (!Number.isFinite(w) || !Number.isFinite(h) || w < 40 || h < 40 || w > 1500 || h > 1500) {
+          throw new Error('Custom board paper dimensions must be between 40 mm and 1500 mm.');
+        }
+        customSizeMm = { widthMm: w, heightMm: h };
+      }
 
+      const board = createRegistrationBoard(
+        {
+          name: trimmedName,
+          dictionary: newBoardDictionary,
+          paperPresetId: newBoardPaperPreset,
+          orientation: newBoardOrientation,
+          customSizeMm,
+          markerOuterSizeMm: newBoardMarkerSize,
+          requestedLayoutMode: newBoardLayoutMode,
+        },
+        boards,
+        legacyRegistrations
+      );
+
+      await onSaveBoard(board);
+      setSelectedBoardId(board.boardId);
+      setShowCreateBoard(false);
+      setNewBoardName(`Studio Board #${boards.length + 2}`);
+
+      // Only pre-fill project calibration paper defaults if the project doesn't have a saved calibration yet
+      if (!savedCalibration) {
+        setCalPaperPreset(board.referenceSurfaceMm.presetId);
+        setCalOrientation(board.referenceSurfaceMm.orientation);
+        setCalCustomW(String(board.referenceSurfaceMm.widthMm));
+        setCalCustomH(String(board.referenceSurfaceMm.heightMm));
+      }
+
+      setStatusMessage({
+        type: 'success',
+        text: `Created reusable board "${board.name}" (${board.boardId}) with unique marker IDs [${board.markers
+          .map((m) => m.id)
+          .join(', ')}].`,
+      });
+    } catch (err: any) {
+      setStatusMessage({
+        type: 'error',
+        text: err?.message || 'Failed to create registration board.',
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // Safely migrate a legacy Stage 1 project-specific board into the reusable board library
+  const handleMigrateLegacyBoard = async () => {
+    if (!workingProject || !legacyRegistration) return;
+    setStatusMessage(null);
+    setIsSaving(true);
+    try {
+      const { board, calibration } = migrateLegacyRegistrationToBoardAndCalibration(
+        legacyRegistration,
+        `${workingProject.name} (Legacy Board)`
+      );
+
+      if (!legacyBoardAlreadyImported) {
+        await onSaveBoard(board);
+      }
+
+      const updatedProject: BreakdownProject = {
+        ...workingProject,
+        updatedAt: new Date().toISOString(),
+        arCalibration: calibration,
+        // Keep legacy arRegistration intact so existing printed references remain traceable
+        arRegistration: legacyRegistration,
+      };
+      await onSaveProject(updatedProject);
+      setWorkingProject(updatedProject);
+      setSelectedBoardId(board.boardId);
+      setStatusMessage({
+        type: 'success',
+        text: `Imported legacy board ${board.boardId} into your reusable board library with identical marker IDs [${board.markers
+          .map((m) => m.id)
+          .join(', ')}]. Your already-printed sheet remains valid.`,
+      });
+    } catch (err: any) {
+      setStatusMessage({
+        type: 'error',
+        text: err?.message || 'Failed to import legacy board.',
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // Save project-specific calibration referencing the currently selected reusable board
+  const handleSaveCalibration = async () => {
+    if (!selectedBoard) {
+      setStatusMessage({
+        type: 'error',
+        text: 'Select an existing registration board or create a new one first.',
+      });
+      return;
+    }
+
+    setStatusMessage(null);
+    setIsSaving(true);
+    try {
+      let customSizeMm;
+      if (calPaperPreset === 'CUSTOM') {
+        const w = parseFloat(calCustomW);
+        const h = parseFloat(calCustomH);
+        if (!Number.isFinite(w) || !Number.isFinite(h) || w < 40 || h < 40 || w > 1500 || h > 1500) {
+          throw new Error('Custom paper width and height must be between 40 mm and 1500 mm.');
+        }
+        customSizeMm = { widthMm: w, heightMm: h };
+      }
+
+      const now = new Date().toISOString();
       let targetProject = workingProject;
       if (!targetProject) {
         if (!currentStudioState.originalImage) {
@@ -213,7 +452,7 @@ export default function AdvancedArSetupModal({
         }
         const trimmedName = newProjectName.trim();
         if (!trimmedName) {
-          throw new Error('Please enter a project name to store this registration board.');
+          throw new Error('Please enter a project name to save calibration.');
         }
         targetProject = {
           id: `project-${Date.now()}`,
@@ -230,98 +469,70 @@ export default function AdvancedArSetupModal({
         };
       }
 
-      const { config, created } = ensureProjectRegistration(
-        targetProject.id,
-        targetProject.arRegistration,
-        {
-          dictionary,
-          paperPresetId,
-          orientation,
-          customSizeMm,
-          markerOuterSizeMm,
-          requestedLayoutMode: requestedLayout,
-        }
-      );
+      const calibration = createProjectCalibration(selectedBoard, {
+        paperPresetId: calPaperPreset,
+        orientation: calOrientation,
+        customSizeMm,
+        updatedAt: now,
+      });
 
       const updatedProject: BreakdownProject = {
         ...targetProject,
-        updatedAt: created ? now : targetProject.updatedAt,
-        arRegistration: config,
+        updatedAt: now,
+        arCalibration: calibration,
       };
 
       await onSaveProject(updatedProject);
       setWorkingProject(updatedProject);
-      setRequestedLayout(config.layoutMode);
       setStatusMessage({
         type: 'success',
-        text: created
-          ? `Registration board ${config.boardId} generated and saved to "${updatedProject.name}".`
-          : `Loaded existing registration board ${config.boardId}.`,
+        text: `Saved project calibration for "${updatedProject.name}" using board ${selectedBoard.boardId} (${calibration.drawingSurface.name}). Board marker IDs remain unchanged.`,
       });
     } catch (err: any) {
       setStatusMessage({
         type: 'error',
-        text: err?.message || 'Failed to enable Advanced AR registration.',
+        text: err?.message || 'Could not save project calibration.',
       });
     } finally {
       setIsSaving(false);
     }
   };
 
-  // Update physical paper/marker geometry while STRICTLY preserving the existing marker IDs
-  const handleUpdateGeometry = async () => {
-    if (!workingProject || !activeConfig) return;
+  const handleDownloadSelectedBoardPdf = () => {
     setStatusMessage(null);
-    setIsSaving(true);
-    try {
-      const customSizeMm = parseCustomSize();
-      const updatedReg = updateRegistrationGeometry(activeConfig, {
-        paperPresetId,
-        orientation,
-        customSizeMm,
-        markerOuterSizeMm,
-        requestedLayoutMode: requestedLayout,
-      });
+    if (selectedBoard) {
+      const result = downloadBoardPdf(selectedBoard);
+      if (result.ok) {
+        setStatusMessage({
+          type: 'success',
+          text: `Downloaded ${result.filename}. Print Page 1 at 100% / Actual Size.`,
+        });
+      } else {
+        setStatusMessage({
+          type: 'error',
+          text: result.error || 'PDF generation failed.',
+        });
+      }
+      return;
+    }
 
-      const updatedProject: BreakdownProject = {
-        ...workingProject,
-        updatedAt: new Date().toISOString(),
-        arRegistration: updatedReg,
-      };
-
-      await onSaveProject(updatedProject);
-      setWorkingProject(updatedProject);
-      setRequestedLayout(updatedReg.layoutMode);
-      setStatusMessage({
-        type: 'success',
-        text: `Sheet geometry updated. Board ID ${updatedReg.boardId} and all four marker IDs were preserved.`,
-      });
-    } catch (err: any) {
-      setStatusMessage({
-        type: 'error',
-        text: err?.message || 'Could not update registration geometry.',
-      });
-    } finally {
-      setIsSaving(false);
+    if (legacyRegistration) {
+      const result = downloadRegistrationPdf(legacyRegistration);
+      if (result.ok) {
+        setStatusMessage({
+          type: 'success',
+          text: `Reprinted legacy sheet ${result.filename}. Print Page 1 at 100% / Actual Size.`,
+        });
+      } else {
+        setStatusMessage({
+          type: 'error',
+          text: result.error || 'PDF generation failed.',
+        });
+      }
     }
   };
 
-  const handleDownloadPdf = () => {
-    if (!activeConfig) return;
-    setStatusMessage(null);
-    const result = downloadRegistrationPdf(activeConfig);
-    if (result.ok) {
-      setStatusMessage({
-        type: 'success',
-        text: `Downloaded ${result.filename}. Remember to print Page 1 at 100% / Actual Size.`,
-      });
-    } else {
-      setStatusMessage({
-        type: 'error',
-        text: result.error || 'PDF generation failed.',
-      });
-    }
-  };
+  const canPreviewLegacy = !selectedBoard && Boolean(legacyRegistration);
 
   return (
     <div
@@ -330,7 +541,7 @@ export default function AdvancedArSetupModal({
       aria-modal="true"
       aria-labelledby="advanced-ar-modal-title"
     >
-      <div className="bg-slate-900 border border-slate-800 w-full max-w-5xl max-h-[92vh] rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+      <div className="bg-slate-900 border border-slate-800 w-full max-w-6xl max-h-[92vh] rounded-2xl shadow-2xl flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between gap-4 shrink-0">
           <div className="min-w-0">
@@ -344,9 +555,9 @@ export default function AdvancedArSetupModal({
             <p className="text-xs text-slate-400 mt-0.5 truncate">
               {workingProject ? workingProject.name : 'Unsaved Studio Session'}
               <span className="mx-1.5" aria-hidden="true">·</span>
-              <span>{isCloudSynced ? 'Saved to cloud account' : 'Saved on this device'}</span>
+              <span>{isCloudSynced ? 'Cloud synced (account)' : 'Local device'}</span>
               <span className="mx-1.5" aria-hidden="true">·</span>
-              <span>Stage 1 foundation (no camera tracking yet)</span>
+              <span>Reusable physical boards + project calibration</span>
             </p>
           </div>
 
@@ -362,7 +573,7 @@ export default function AdvancedArSetupModal({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6">
-          {/* Feedback Banner */}
+          {/* Status Message */}
           {statusMessage && (
             <div
               className={`mb-5 px-4 py-3 rounded-lg border text-xs font-medium flex items-start gap-2.5 ${
@@ -380,183 +591,475 @@ export default function AdvancedArSetupModal({
             </div>
           )}
 
-          {/* Unsaved Project Notice */}
-          {!workingProject && (
-            <div className="mb-6 bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
-              <div className="flex items-start gap-2.5">
-                <FolderPlus className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-                <div>
-                  <h3 className="text-xs font-bold text-slate-100">
-                    Save as a project to lock your unique ArUco markers
+          {/* Legacy Stage 1 Migration Notice (non-destructive) */}
+          {legacyRegistration && !savedCalibration && (
+            <div className="mb-5 bg-amber-950/25 border border-amber-800/50 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Archive className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <h3 className="text-xs font-bold text-amber-200">
+                    Legacy Stage 1 Registration Found ({legacyRegistration.boardId})
                   </h3>
-                  <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
-                    Markers are permanently tied to a project ID so reopening or reprinting always yields the exact same four markers.
+                  <p className="text-[11px] text-amber-200/80 mt-0.5 leading-relaxed">
+                    This project has a previous project-specific registration with markers{' '}
+                    <span className="font-mono">
+                      [{legacyRegistration.markers.map((m) => m.id).join(', ')}]
+                    </span>
+                    . Importing it adds the exact same board and marker IDs to your reusable board library so already-printed sheets remain valid.
                   </p>
                 </div>
               </div>
-              <div className="flex flex-col sm:flex-row gap-3">
-                <input
-                  type="text"
-                  value={newProjectName}
-                  onChange={(e) => setNewProjectName(e.target.value)}
-                  placeholder="Project name"
-                  className="flex-1 px-3 py-2 bg-slate-900 border border-slate-800 rounded-lg text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500/60"
-                />
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleMigrateLegacyBoard}
+                  disabled={isSaving}
+                  className="px-3.5 py-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  Import Legacy Board
+                </button>
               </div>
             </div>
           )}
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            {/* Left Column: Config & Details */}
-            <div className="lg:col-span-5 space-y-5">
-              {/* Saved Board Summary (when enabled) */}
-              {activeConfig && (
-                <section className="space-y-3 pb-5 border-b border-slate-800">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <h3 className="text-xs font-bold text-slate-100">Saved Registration Board</h3>
-                    <span className="text-xs font-mono font-bold text-amber-400 tabular-nums">
-                      {activeConfig.boardId}
+          {/* Board Switch Confirmation Guard */}
+          {pendingSwitchBoardId && (
+            <div className="mb-5 bg-slate-950 border border-amber-500/50 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <ArrowRightLeft className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="text-xs font-bold text-slate-100">
+                    Switch this project to a different physical board?
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Currently saved board:{' '}
+                    <span className="font-mono text-amber-400">
+                      {savedCalibration?.boardId}
                     </span>
-                  </div>
-
-                  <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-xs">
-                    <div>
-                      <dt className="text-slate-500">Dictionary</dt>
-                      <dd className="text-slate-200 font-mono text-[11px] mt-0.5">
-                        {activeConfig.dictionary}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-slate-500">Sheet Version</dt>
-                      <dd className="text-slate-200 font-mono tabular-nums mt-0.5">
-                        v{activeConfig.sheetVersion}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-slate-500">Board Frame Size</dt>
-                      <dd className="text-slate-200 font-mono tabular-nums mt-0.5">
-                        {activeConfig.boardBoundsMm.widthMm} × {activeConfig.boardBoundsMm.heightMm} mm
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-slate-500">Diagonal Check</dt>
-                      <dd className="text-slate-200 font-mono tabular-nums mt-0.5">
-                        {activeConfig.verificationDistancesMm.diagonalCenterSpanMm} mm
-                      </dd>
-                    </div>
-                  </dl>
-
-                  {/* Four Unique Marker IDs & Coordinates */}
-                  <div className="pt-2">
-                    <table className="w-full text-xs border-collapse">
-                      <thead>
-                        <tr className="border-b border-slate-800 text-slate-500 text-left">
-                          <th className="py-1.5 font-medium">Corner</th>
-                          <th className="py-1.5 font-medium">ID</th>
-                          <th className="py-1.5 font-medium text-right">Center (mm)</th>
-                        </tr>
-                      </thead>
-                      <tbody className="font-mono tabular-nums text-[11px]">
-                        {activeConfig.markers.map((m) => (
-                          <tr key={m.corner} className="border-b border-slate-800/60 last:border-b-0">
-                            <td className="py-1.5 text-slate-300 font-sans font-medium">
-                              {m.corner} · {m.label}
-                            </td>
-                            <td className="py-1.5 text-amber-400 font-bold">{m.id}</td>
-                            <td className="py-1.5 text-slate-300 text-right">
-                              ({m.centerMm.xMm}, {m.centerMm.yMm})
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  <p className="text-[11px] text-slate-500">
-                    Created {new Date(activeConfig.createdAt).toLocaleString()}
-                    <span className="mx-1.5" aria-hidden="true">·</span>
-                    Origin (0, 0) mm at outer TL corner
+                    . Switching to{' '}
+                    <span className="font-mono text-slate-200">{pendingSwitchBoardId}</span>{' '}
+                    does not alter either board&apos;s markers, and takes effect only after you save calibration.
                   </p>
-                </section>
-              )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setPendingSwitchBoardId(null)}
+                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+                >
+                  Keep Current
+                </button>
+                <button
+                  type="button"
+                  onClick={confirmSwitchBoard}
+                  className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold rounded-lg cursor-pointer whitespace-nowrap"
+                >
+                  Select Different Board
+                </button>
+              </div>
+            </div>
+          )}
 
-              {/* Sheet & Paper Settings */}
-              <section className="space-y-4">
-                <h3 className="text-xs font-bold text-slate-100">
-                  {activeConfig ? 'Sheet & Paper Dimensions' : 'Configure Registration Board'}
-                </h3>
+          {/* Unsaved Project Notice */}
+          {!workingProject && (
+            <div className="mb-5 bg-slate-950 border border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center gap-3">
+              <div className="flex items-start gap-2.5 flex-1 min-w-0">
+                <FolderPlus className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="text-xs font-bold text-slate-100">
+                    New project name for calibration
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Reusable boards can be created or reprinted anytime. Enter a project name to save your drawing paper calibration.
+                  </p>
+                </div>
+              </div>
+              <input
+                type="text"
+                value={newProjectName}
+                onChange={(e) => setNewProjectName(e.target.value)}
+                placeholder="Project name"
+                className="w-full sm:w-64 px-3 py-2 bg-slate-900 border border-slate-800 rounded-lg text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500/60"
+              />
+            </div>
+          )}
 
-                {/* Dictionary selector (locked once generated so markers never silently change) */}
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-slate-400 block">
-                    ArUco Dictionary {activeConfig ? '(locked for project)' : ''}
-                  </label>
-                  {activeConfig ? (
-                    <p className="text-xs text-slate-300 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 font-mono">
-                      {activeConfig.dictionary}
-                    </p>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {dictionaries.map((d) => {
-                        const selected = dictionary === d.id;
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {/* Left Column: 1. Reusable Physical Board  +  2. Project Calibration */}
+            <div className="lg:col-span-5 space-y-6">
+              {/* SECTION 1: REUSABLE PHYSICAL BOARD */}
+              <section className="space-y-3 pb-5 border-b border-slate-800">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-amber-500" />
+                    <span>1. Reusable Physical Board</span>
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowCreateBoard((prev) => !prev);
+                      setStatusMessage(null);
+                    }}
+                    className="flex items-center gap-1 px-2.5 py-1 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-amber-400 text-[11px] font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{showCreateBoard ? 'Cancel' : 'New Board'}</span>
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-snug">
+                  Print once and reuse the same physical board across multiple painting projects. Board marker IDs never change when reused.
+                </p>
+
+                {/* Board Library List */}
+                {!showCreateBoard && (
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    {boards.length === 0 ? (
+                      <div className="bg-slate-950 border border-dashed border-slate-800 rounded-lg p-4 text-center">
+                        <p className="text-xs text-slate-400">
+                          No reusable boards in your library yet.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setShowCreateBoard(true)}
+                          className="mt-2.5 inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold rounded-lg cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Create Your First Board</span>
+                        </button>
+                      </div>
+                    ) : (
+                      boards.map((b) => {
+                        const isSelected = b.boardId === selectedBoardId;
+                        const isSavedForProject = savedCalibration?.boardId === b.boardId;
+                        const count = boardUsageCount[b.boardId] ?? 0;
                         return (
                           <button
-                            key={d.id}
+                            key={b.boardId}
                             type="button"
-                            onClick={() => setDictionary(d.id)}
+                            onClick={() => handleSelectBoard(b.boardId)}
                             className={`w-full text-left px-3 py-2.5 rounded-lg border transition-colors cursor-pointer ${
-                              selected
-                                ? 'bg-slate-950 border-amber-500/60 text-slate-100'
-                                : 'bg-slate-950/40 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                              isSelected
+                                ? 'bg-slate-950 border-amber-500/70'
+                                : 'bg-slate-950/40 border-slate-800 hover:border-slate-700'
                             }`}
                           >
-                            <div className="text-xs font-bold">{d.displayName}</div>
-                            <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                              {d.compatibilityNote}
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-slate-100 truncate">
+                                {b.name}
+                              </span>
+                              <span className="text-[10px] font-mono font-bold text-amber-400 tabular-nums shrink-0">
+                                {b.boardId}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 mt-1 text-[11px] text-slate-400 font-mono tabular-nums">
+                              <span>
+                                {b.referenceSurfaceMm.name} · {b.markerOuterSizeMm} mm · IDs [
+                                {b.markers.map((m) => m.id).join(',')}]
+                              </span>
+                              <span className="text-slate-500 font-sans shrink-0">
+                                {isSavedForProject
+                                  ? 'Assigned'
+                                  : count > 0
+                                  ? `${count} proj`
+                                  : 'Unused'}
+                              </span>
                             </div>
                           </button>
                         );
-                      })}
-                    </div>
-                  )}
-                </div>
+                      })
+                    )}
+                  </div>
+                )}
 
-                {/* Drawing Paper Size Preset */}
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-slate-400 block">
-                    Drawing Paper Size
-                  </label>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {PAPER_SIZE_PRESETS.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => setPaperPresetId(p.id)}
-                        className={`px-2 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
-                          paperPresetId === p.id
-                            ? 'bg-slate-800 border-amber-500/60 text-amber-400'
-                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        {p.name}
-                      </button>
-                    ))}
+                {/* Create New Reusable Board Form */}
+                {showCreateBoard && (
+                  <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3.5">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-slate-400 block">
+                        Board Name
+                      </label>
+                      <input
+                        type="text"
+                        value={newBoardName}
+                        onChange={(e) => setNewBoardName(e.target.value)}
+                        placeholder="e.g., Studio A4 Rigid Frame"
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-amber-500/60"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-medium text-slate-400 block">
+                        ArUco Dictionary
+                      </label>
+                      <div className="space-y-1.5">
+                        {dictionaries.map((d) => (
+                          <button
+                            key={d.id}
+                            type="button"
+                            onClick={() => setNewBoardDictionary(d.id)}
+                            className={`w-full text-left px-2.5 py-2 rounded-lg border text-xs cursor-pointer ${
+                              newBoardDictionary === d.id
+                                ? 'bg-slate-900 border-amber-500/60 text-slate-100'
+                                : 'bg-slate-900/40 border-slate-800 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            <div className="font-bold text-[11px]">{d.displayName}</div>
+                            <div className="text-[10px] text-slate-500 mt-0.5 leading-snug">
+                              {d.compatibilityNote}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-medium text-slate-400 block">
+                        Target Board Paper Size (for frame layout)
+                      </label>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {PAPER_SIZE_PRESETS.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => setNewBoardPaperPreset(p.id)}
+                            className={`px-2 py-1.5 text-[11px] font-semibold rounded-md border cursor-pointer whitespace-nowrap ${
+                              newBoardPaperPreset === p.id
+                                ? 'bg-slate-800 border-amber-500/60 text-amber-400'
+                                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {p.name}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => setNewBoardPaperPreset('CUSTOM')}
+                          className={`px-2 py-1.5 text-[11px] font-semibold rounded-md border cursor-pointer whitespace-nowrap ${
+                            newBoardPaperPreset === 'CUSTOM'
+                              ? 'bg-slate-800 border-amber-500/60 text-amber-400'
+                              : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Custom mm
+                        </button>
+                      </div>
+                    </div>
+
+                    {newBoardPaperPreset === 'CUSTOM' ? (
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <input
+                          type="number"
+                          min={40}
+                          max={1500}
+                          value={newBoardCustomW}
+                          onChange={(e) => setNewBoardCustomW(e.target.value)}
+                          placeholder="Width mm"
+                          className="px-2.5 py-1.5 bg-slate-900 border border-slate-800 rounded-md text-xs font-mono text-slate-100"
+                        />
+                        <input
+                          type="number"
+                          min={40}
+                          max={1500}
+                          value={newBoardCustomH}
+                          onChange={(e) => setNewBoardCustomH(e.target.value)}
+                          placeholder="Height mm"
+                          className="px-2.5 py-1.5 bg-slate-900 border border-slate-800 rounded-md text-xs font-mono text-slate-100"
+                        />
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
+                        {(['portrait', 'landscape'] as PaperOrientation[]).map((ori) => (
+                          <button
+                            key={ori}
+                            type="button"
+                            onClick={() => setNewBoardOrientation(ori)}
+                            className={`py-1 text-[11px] font-semibold rounded-md capitalize cursor-pointer ${
+                              newBoardOrientation === ori
+                                ? 'bg-slate-800 text-amber-400'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {ori}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-400">Marker Black Square Size</span>
+                        <span className="font-mono font-bold text-amber-400 tabular-nums">
+                          {newBoardMarkerSize} mm
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={20}
+                        max={48}
+                        step={2}
+                        value={newBoardMarkerSize}
+                        onChange={(e) =>
+                          setNewBoardMarkerSize(parseInt(e.target.value, 10))
+                        }
+                        className="w-full h-1.5 bg-slate-900 rounded-lg appearance-none cursor-pointer accent-amber-500"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-medium text-slate-400 block">
+                        A4 Print Layout
+                      </label>
+                      <div className="grid grid-cols-2 gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
+                        <button
+                          type="button"
+                          disabled={!newBoardFitInfo?.fitsIntegratedA4}
+                          onClick={() => setNewBoardLayoutMode('integrated-frame')}
+                          className={`py-1.5 text-[11px] font-semibold rounded-md cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
+                            newBoardLayoutMode === 'integrated-frame'
+                              ? 'bg-slate-800 text-amber-400'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Integrated A4
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewBoardLayoutMode('detachable-tabs')}
+                          className={`py-1.5 text-[11px] font-semibold rounded-md cursor-pointer whitespace-nowrap ${
+                            newBoardLayoutMode === 'detachable-tabs'
+                              ? 'bg-slate-800 text-amber-400'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Detachable Tabs
+                        </button>
+                      </div>
+                      {newBoardFitInfo && (
+                        <p className="text-[10px] font-mono text-slate-400 leading-snug">
+                          Frame: {newBoardFitInfo.bounds.widthMm} ×{' '}
+                          {newBoardFitInfo.bounds.heightMm} mm ·{' '}
+                          {newBoardFitInfo.fitsIntegratedA4
+                            ? 'Fits 1:1 on single A4 sheet (≤ 190 × 235 mm)'
+                            : 'Exceeds A4 usable area (190 × 235 mm) — detachable tabs required'}
+                        </p>
+                      )}
+                    </div>
+
                     <button
                       type="button"
-                      onClick={() => setPaperPresetId('CUSTOM')}
+                      onClick={handleCreateBoard}
+                      disabled={isSaving}
+                      className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-xs rounded-lg transition-colors cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>
+                        {isSaving ? 'Creating Board...' : 'Create Reusable Board'}
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Selected Board Details & Reprint */}
+                {selectedBoard && !showCreateBoard && (
+                  <div className="space-y-3 pt-1">
+                    <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-[11px]">
+                      <div>
+                        <dt className="text-slate-500">Board Frame</dt>
+                        <dd className="text-slate-200 font-mono tabular-nums mt-0.5">
+                          {selectedBoard.boardBoundsMm.widthMm} ×{' '}
+                          {selectedBoard.boardBoundsMm.heightMm} mm
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-slate-500">Interior Clear Area</dt>
+                        <dd className="text-slate-200 font-mono tabular-nums mt-0.5">
+                          {selectedBoardClearArea?.widthMm} ×{' '}
+                          {selectedBoardClearArea?.heightMm} mm
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-slate-500">Dictionary</dt>
+                        <dd className="text-slate-200 font-mono mt-0.5">
+                          {selectedBoard.dictionary}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-slate-500">Diagonal Check</dt>
+                        <dd className="text-slate-200 font-mono tabular-nums mt-0.5">
+                          {selectedBoard.verificationDistancesMm.diagonalCenterSpanMm} mm
+                        </dd>
+                      </div>
+                    </dl>
+
+                    <button
+                      type="button"
+                      onClick={handleDownloadSelectedBoardPdf}
+                      className="w-full flex items-center justify-center gap-2 py-2 px-4 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-100 font-semibold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5 text-amber-500" />
+                      <span>Download / Reprint Board PDF</span>
+                    </button>
+                  </div>
+                )}
+
+                {!selectedBoard && legacyRegistration && !showCreateBoard && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadSelectedBoardPdf}
+                    className="w-full flex items-center justify-center gap-2 py-2 px-4 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-100 font-semibold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5 text-amber-500" />
+                    <span>Reprint Legacy Sheet ({legacyRegistration.boardId})</span>
+                  </button>
+                )}
+              </section>
+
+              {/* SECTION 2: PROJECT-SPECIFIC CALIBRATION */}
+              <section className="space-y-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold text-slate-100">
+                    2. Project Drawing Paper Calibration
+                  </h3>
+                  {savedCalibration && (
+                    <span className="text-[10px] font-mono text-emerald-400 tabular-nums">
+                      Saved · {savedCalibration.boardId}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-400 leading-snug">
+                  Stored per project and linked to the selected board ID. Changing this paper size never modifies or regenerates your physical board.
+                </p>
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  {PAPER_SIZE_PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setCalPaperPreset(p.id)}
                       className={`px-2 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
-                        paperPresetId === 'CUSTOM'
+                        calPaperPreset === p.id
                           ? 'bg-slate-800 border-amber-500/60 text-amber-400'
                           : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      Custom mm
+                      {p.name}
                     </button>
-                  </div>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setCalPaperPreset('CUSTOM')}
+                    className={`px-2 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                      calPaperPreset === 'CUSTOM'
+                        ? 'bg-slate-800 border-amber-500/60 text-amber-400'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Custom mm
+                  </button>
                 </div>
 
-                {/* Orientation or Custom Dimensions */}
-                {paperPresetId === 'CUSTOM' ? (
+                {calPaperPreset === 'CUSTOM' ? (
                   <div className="grid grid-cols-2 gap-3">
                     <div className="space-y-1">
                       <label className="text-xs text-slate-400 block">Width (mm)</label>
@@ -565,8 +1068,8 @@ export default function AdvancedArSetupModal({
                         min={40}
                         max={1500}
                         step={1}
-                        value={customWidthMm}
-                        onChange={(e) => setCustomWidthMm(e.target.value)}
+                        value={calCustomW}
+                        onChange={(e) => setCalCustomW(e.target.value)}
                         className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono tabular-nums text-slate-100 focus:outline-none focus:border-amber-500/60"
                       />
                     </div>
@@ -577,168 +1080,87 @@ export default function AdvancedArSetupModal({
                         min={40}
                         max={1500}
                         step={1}
-                        value={customHeightMm}
-                        onChange={(e) => setCustomHeightMm(e.target.value)}
+                        value={calCustomH}
+                        onChange={(e) => setCalCustomH(e.target.value)}
                         className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono tabular-nums text-slate-100 focus:outline-none focus:border-amber-500/60"
                       />
                     </div>
                   </div>
                 ) : (
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-medium text-slate-400 block">
-                      Paper Orientation
-                    </label>
-                    <div className="grid grid-cols-2 gap-1.5 bg-slate-950 p-1 rounded-lg border border-slate-800">
-                      {(['portrait', 'landscape'] as PaperOrientation[]).map((ori) => (
-                        <button
-                          key={ori}
-                          type="button"
-                          onClick={() => setOrientation(ori)}
-                          className={`py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer capitalize ${
-                            orientation === ori
-                              ? 'bg-slate-800 text-amber-400'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          {ori}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* Marker Outer Size (mm) */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <label className="font-medium text-slate-400">
-                      Marker Black Square Size
-                    </label>
-                    <span className="font-mono font-bold text-amber-400 tabular-nums">
-                      {markerOuterSizeMm} mm
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={20}
-                    max={48}
-                    step={2}
-                    value={markerOuterSizeMm}
-                    onChange={(e) => setMarkerOuterSizeMm(parseInt(e.target.value, 10))}
-                    className="w-full h-1.5 bg-slate-950 rounded-lg appearance-none cursor-pointer accent-amber-500"
-                  />
-                  <div className="flex justify-between text-[11px] text-slate-500 font-mono tabular-nums">
-                    <span>20 mm</span>
-                    <span>32 mm (default)</span>
-                    <span>48 mm</span>
-                  </div>
-                </div>
-
-                {/* Layout Mode (Integrated A4 vs Detachable Corner Tabs) */}
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-slate-400 block">
-                    Printable A4 Layout Mode
-                  </label>
                   <div className="grid grid-cols-2 gap-1.5 bg-slate-950 p-1 rounded-lg border border-slate-800">
-                    <button
-                      type="button"
-                      disabled={!draftFitInfo?.fitsIntegratedA4}
-                      onClick={() => setRequestedLayout('integrated-frame')}
-                      className={`py-2 px-2 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
-                        requestedLayout === 'integrated-frame'
-                          ? 'bg-slate-800 text-amber-400'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      Integrated Frame
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRequestedLayout('detachable-tabs')}
-                      className={`py-2 px-2 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                        requestedLayout === 'detachable-tabs'
-                          ? 'bg-slate-800 text-amber-400'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      Detachable Tabs
-                    </button>
-                  </div>
-                  {draftFitInfo && !draftFitInfo.fitsIntegratedA4 && (
-                    <p className="text-[11px] text-amber-300/90 leading-snug pt-0.5">
-                      Full outer frame ({draftFitInfo.bounds.widthMm} × {draftFitInfo.bounds.heightMm} mm) exceeds a single A4 sheet. Detachable Corner Tabs are required so markers stay exact 1:1 size and outside your paper.
-                    </p>
-                  )}
-                </div>
-
-                {/* Validation warnings/errors */}
-                {activeValidation && activeValidation.warnings.length > 0 && (
-                  <div className="text-[11px] text-amber-300 bg-amber-950/25 border border-amber-800/40 rounded-lg p-3 space-y-1">
-                    {activeValidation.warnings.map((w) => (
-                      <p key={w.code}>{w.message}</p>
+                    {(['portrait', 'landscape'] as PaperOrientation[]).map((ori) => (
+                      <button
+                        key={ori}
+                        type="button"
+                        onClick={() => setCalOrientation(ori)}
+                        className={`py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer capitalize ${
+                          calOrientation === ori
+                            ? 'bg-slate-800 text-amber-400'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {ori}
+                      </button>
                     ))}
                   </div>
                 )}
 
-                {/* Primary Actions */}
-                <div className="pt-2 space-y-2">
-                  {!activeConfig ? (
-                    <button
-                      type="button"
-                      onClick={handleEnableAdvancedAr}
-                      disabled={isSaving}
-                      className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                      style={{ minHeight: '42px' }}
-                    >
-                      <Scan className="w-4 h-4" />
-                      <span>
-                        {isSaving
-                          ? 'Generating Board...'
-                          : 'Enable Advanced AR & Generate Board'}
-                      </span>
-                    </button>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        onClick={handleDownloadPdf}
-                        className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                        style={{ minHeight: '42px' }}
-                      >
-                        <Download className="w-4 h-4" />
-                        <span>Download Printable A4 PDF</span>
-                      </button>
+                {selectedBoard && calibrationFit && !calibrationFit.fitsInsideBoard && (
+                  <div className="text-[11px] text-red-300 bg-red-950/30 border border-red-900/60 rounded-lg p-3 leading-snug">
+                    {calibrationFit.drawingSurface.name} (
+                    {calibrationFit.drawingSurface.widthMm} ×{' '}
+                    {calibrationFit.drawingSurface.heightMm} mm) exceeds the clear interior area (
+                    {calibrationFit.clearAreaMm.widthMm} ×{' '}
+                    {calibrationFit.clearAreaMm.heightMm} mm) of board{' '}
+                    <span className="font-mono">{selectedBoard.boardId}</span>. Select or create a larger physical board so all markers and quiet zones remain outside the paper.
+                  </div>
+                )}
 
-                      {hasGeometryChanges && (
-                        <button
-                          type="button"
-                          onClick={handleUpdateGeometry}
-                          disabled={isSaving}
-                          className="w-full flex items-center justify-center gap-2 py-2 px-4 bg-slate-950 hover:bg-slate-800 border border-amber-500/40 text-amber-400 font-semibold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
-                          style={{ minHeight: '40px' }}
-                        >
-                          <Ruler className="w-3.5 h-3.5" />
-                          <span>
-                            {isSaving
-                              ? 'Updating Sheet...'
-                              : 'Update Sheet Size (Keep Same Marker IDs)'}
-                          </span>
-                        </button>
-                      )}
-                    </>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  onClick={handleSaveCalibration}
+                  disabled={
+                    isSaving ||
+                    !selectedBoard ||
+                    Boolean(calibrationFit && !calibrationFit.fitsInsideBoard)
+                  }
+                  className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                  style={{ minHeight: '42px' }}
+                >
+                  <Check className="w-4 h-4" />
+                  <span>
+                    {isSaving
+                      ? 'Saving Calibration...'
+                      : isSwitchingSavedBoard
+                      ? 'Save Calibration with Selected Board'
+                      : 'Save Project Calibration'}
+                  </span>
+                </button>
               </section>
             </div>
 
             {/* Right Column: Live Vector Preview & Print Instructions */}
             <div className="lg:col-span-7 space-y-5">
-              {activeConfig ? (
+              {selectedBoard || canPreviewLegacy ? (
                 <>
                   <div className="flex items-center justify-between gap-3">
-                    <h3 className="text-xs font-bold text-slate-100">
-                      Registration Layout Preview
-                    </h3>
-                    <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
+                    <div className="min-w-0">
+                      <h3 className="text-xs font-bold text-slate-100 truncate">
+                        {selectedBoard
+                          ? `${selectedBoard.name} · ${selectedBoard.boardId}`
+                          : `Legacy Sheet · ${legacyRegistration?.boardId}`}
+                      </h3>
+                      <p className="text-[11px] text-slate-400 mt-0.5 font-mono tabular-nums">
+                        {selectedBoard
+                          ? `Markers: [${selectedBoard.markers
+                              .map((m) => `${m.corner}:${m.id}`)
+                              .join(' · ')}]`
+                          : `Legacy markers: [${legacyRegistration?.markers
+                              .map((m) => `${m.corner}:${m.id}`)
+                              .join(' · ')}]`}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg shrink-0">
                       <button
                         type="button"
                         onClick={() => setPreviewMode('board')}
@@ -764,7 +1186,15 @@ export default function AdvancedArSetupModal({
                     </div>
                   </div>
 
-                  <RegistrationBoardPreview config={activeConfig} viewMode={previewMode} />
+                  <RegistrationBoardPreview
+                    board={selectedBoard}
+                    calibrationSurface={calibrationFit?.drawingSurface ?? null}
+                    calibrationOverflows={Boolean(
+                      calibrationFit && !calibrationFit.fitsInsideBoard
+                    )}
+                    config={canPreviewLegacy ? legacyRegistration : null}
+                    viewMode={previewMode}
+                  />
 
                   {/* Printing & Physical Placement Instructions */}
                   <section className="pt-4 border-t border-slate-800 space-y-2.5">
@@ -777,19 +1207,33 @@ export default function AdvancedArSetupModal({
                         <strong className="text-slate-100">Print at 100% / Actual Size</strong> on A4 matte white paper. Disable &ldquo;Fit to Page&rdquo;, &ldquo;Shrink to Fit&rdquo;, or borderless scaling.
                       </li>
                       <li>
-                        Measure the printed <span className="font-mono text-amber-400">100 mm</span> verification bar at the bottom of Page 1 with a physical ruler to confirm true scale.
+                        Measure the printed <span className="font-mono text-amber-400">100 mm</span> verification bar at the bottom of Page 1 with a physical ruler to confirm true 1:1 scale.
                       </li>
-                      {activeConfig.layoutMode === 'integrated-frame' ? (
+                      {(selectedBoard?.layoutMode ?? legacyRegistration?.layoutMode) ===
+                      'integrated-frame' ? (
                         <li>
-                          Mount Page 1 flat onto a rigid backing board and tape your drawing paper inside the dashed placement zone so all four outer markers stay uncovered.
+                          Mount Page 1 flat onto a rigid backing board and secure your drawing paper inside the clear interior so all four outer markers and white quiet zones remain uncovered.
                         </li>
                       ) : (
                         <li>
-                          Cut out all four corner tabs on the dashed lines without trimming into the white quiet zone. Align each tab&rsquo;s corner mark to its matching paper corner (<span className="font-mono">{activeConfig.markerOffsetFromSurfaceMm} mm</span> gap) and tape flat onto a rigid board.
+                          Cut out all four corner tabs along the dashed lines without trimming into the white quiet zone. Align each tab&rsquo;s corner mark with a{' '}
+                          <span className="font-mono">
+                            {selectedBoard?.markerOffsetFromSurfaceMm ??
+                              legacyRegistration?.markerOffsetFromSurfaceMm}{' '}
+                            mm
+                          </span>{' '}
+                          gap and tape flat onto a rigid board.
                         </li>
                       )}
                       <li>
-                        Verify squareness by checking both diagonals (TL↔BR and TR↔BL center-to-center) equal <span className="font-mono text-amber-400">{activeConfig.verificationDistancesMm.diagonalCenterSpanMm} mm</span>.
+                        Verify squareness: both diagonals (TL↔BR and TR↔BL center-to-center) must measure{' '}
+                        <span className="font-mono text-amber-400">
+                          {selectedBoard?.verificationDistancesMm.diagonalCenterSpanMm ??
+                            legacyRegistration?.verificationDistancesMm
+                              .diagonalCenterSpanMm}{' '}
+                          mm
+                        </span>
+                        .
                       </li>
                     </ol>
                   </section>
@@ -798,17 +1242,11 @@ export default function AdvancedArSetupModal({
                 <div className="bg-slate-950 border border-dashed border-slate-800 rounded-xl p-10 text-center space-y-3">
                   <Scan className="w-10 h-10 text-slate-600 mx-auto" />
                   <h3 className="text-sm font-bold text-slate-200">
-                    No Registration Board Yet
+                    Select or Create a Reusable Board
                   </h3>
                   <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
-                    Choose your ArUco dictionary, drawing paper size, and marker size on the left, then click <strong className="text-slate-200">Enable Advanced AR &amp; Generate Board</strong>. Four unique, machine-readable markers will be saved permanently to this project.
+                    Create one physical ArUco registration board and reuse it across multiple painting projects. Then select your project&rsquo;s drawing paper size and save calibration.
                   </p>
-                  {draftFitInfo && (
-                    <p className="text-[11px] font-mono text-slate-500 tabular-nums pt-2">
-                      Preview outer frame: {draftFitInfo.bounds.widthMm} × {draftFitInfo.bounds.heightMm} mm ·{' '}
-                      {draftFitInfo.fitsIntegratedA4 ? 'Fits 1:1 on one A4 sheet' : 'Uses 1:1 detachable corner tabs'}
-                    </p>
-                  )}
                 </div>
               )}
             </div>

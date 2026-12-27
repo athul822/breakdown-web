@@ -1,5 +1,5 @@
 import { StudioMode } from '../components/Toolbar';
-import { ArRegistrationConfig } from '../ar/types';
+import { ArProjectCalibration, ArRegistrationConfig } from '../ar/types';
 
 export interface BreakdownProject {
   id: string;
@@ -13,6 +13,8 @@ export interface BreakdownProject {
   outlineOpacity: number;
   outlineThreshold: number;
   selectedPaletteId: string;
-  /** Optional Stage 1 Advanced AR registration board configuration. */
+  /** Stage 1.1+ project-specific calibration referencing a reusable ArRegistrationBoard by boardId. */
+  arCalibration?: ArProjectCalibration;
+  /** Legacy Stage 1 project-specific registration board config (kept for backward compatibility). */
   arRegistration?: ArRegistrationConfig;
 }

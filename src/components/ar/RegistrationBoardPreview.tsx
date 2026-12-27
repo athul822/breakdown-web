@@ -10,12 +10,25 @@ import {
   A4_SHEET_MM,
   generateMarkerMatrix,
 } from '../../ar';
-import { ArRegistrationConfig, MarkerCornerId, RegistrationMarker } from '../../ar/types';
+import {
+  ArRegistrationBoard,
+  ArRegistrationConfig,
+  DrawingSurfaceGeometry,
+  MarkerCornerId,
+  RegistrationMarker,
+} from '../../ar/types';
 
 export type PreviewMode = 'board' | 'sheet';
 
 interface RegistrationBoardPreviewProps {
-  config: ArRegistrationConfig;
+  /** Reusable physical board (Stage 1.1+). */
+  board?: ArRegistrationBoard | null;
+  /** Optional project-specific drawing paper placed inside the reusable board. */
+  calibrationSurface?: DrawingSurfaceGeometry | null;
+  /** Whether the calibrated paper exceeds the board's clear interior area. */
+  calibrationOverflows?: boolean;
+  /** Legacy Stage 1 config fallback (used when previewing unmigrated configs). */
+  config?: ArRegistrationConfig | null;
   viewMode: PreviewMode;
 }
 
@@ -88,9 +101,31 @@ function SvgArucoMarker({
  *   2. `sheet`: Exact preview of printable A4 Page 1 (integrated frame or detachable tabs).
  */
 export default function RegistrationBoardPreview({
-  config,
+  board,
+  calibrationSurface,
+  calibrationOverflows = false,
+  config: legacyConfig,
   viewMode,
 }: RegistrationBoardPreviewProps) {
+  const active = board
+    ? {
+        boardId: board.boardId,
+        dictionary: board.dictionary,
+        sheetVersion: board.sheetVersion,
+        layoutMode: board.layoutMode,
+        markerOffsetFromSurfaceMm: board.markerOffsetFromSurfaceMm,
+        boardBoundsMm: board.boardBoundsMm,
+        drawingSurface: board.referenceSurfaceMm,
+        markers: board.markers,
+      }
+    : legacyConfig;
+
+  if (!active) {
+    return null;
+  }
+
+  const config = active;
+
   if (viewMode === 'sheet') {
     const pageW = A4_SHEET_MM.widthMm;
     const pageH = A4_SHEET_MM.heightMm;
@@ -401,17 +436,31 @@ export default function RegistrationBoardPreview({
           strokeDasharray={`${strokeW * 4} ${strokeW * 3}`}
         />
 
-        {/* Drawing surface area (strictly inside the 4 outer markers) */}
+        {/* Nominal board drawing surface */}
         <rect
           x={ds.positionMm.xMm}
           y={ds.positionMm.yMm}
           width={ds.widthMm}
           height={ds.heightMm}
-          fill="#ffffff"
-          stroke="#d97706"
-          strokeWidth={strokeW * 1.25}
+          fill={calibrationSurface ? '#f1f5f9' : '#ffffff'}
+          stroke={calibrationSurface ? '#94a3b8' : '#d97706'}
+          strokeWidth={strokeW * (calibrationSurface ? 0.9 : 1.25)}
           strokeDasharray={`${strokeW * 3} ${strokeW * 2}`}
         />
+
+        {/* Project-specific calibrated paper overlay (when viewing a reusable board with a project surface) */}
+        {calibrationSurface && (
+          <rect
+            x={calibrationSurface.positionMm.xMm}
+            y={calibrationSurface.positionMm.yMm}
+            width={calibrationSurface.widthMm}
+            height={calibrationSurface.heightMm}
+            fill={calibrationOverflows ? 'rgba(239, 68, 68, 0.14)' : 'rgba(255, 255, 255, 0.96)'}
+            stroke={calibrationOverflows ? '#dc2626' : '#d97706'}
+            strokeWidth={strokeW * 1.4}
+            strokeDasharray={`${strokeW * 2.5} ${strokeW * 1.8}`}
+          />
+        )}
 
         {/* Center diagonal check lines */}
         <line
@@ -435,25 +484,40 @@ export default function RegistrationBoardPreview({
 
         {/* Paper surface label */}
         <text
-          x={ds.positionMm.xMm + ds.widthMm / 2}
-          y={ds.positionMm.yMm + ds.heightMm / 2 - fontSize * 0.6}
-          fill="#0f172a"
+          x={
+            (calibrationSurface ?? ds).positionMm.xMm +
+            (calibrationSurface ?? ds).widthMm / 2
+          }
+          y={
+            (calibrationSurface ?? ds).positionMm.yMm +
+            (calibrationSurface ?? ds).heightMm / 2 -
+            fontSize * 0.6
+          }
+          fill={calibrationOverflows ? '#b91c1c' : '#0f172a'}
           fontSize={fontSize * 1.05}
           fontWeight={700}
           textAnchor="middle"
           fontFamily="sans-serif"
         >
-          Drawing Surface
+          {calibrationSurface ? 'Project Paper' : 'Drawing Surface'}
         </text>
         <text
-          x={ds.positionMm.xMm + ds.widthMm / 2}
-          y={ds.positionMm.yMm + ds.heightMm / 2 + fontSize * 0.85}
-          fill="#475569"
+          x={
+            (calibrationSurface ?? ds).positionMm.xMm +
+            (calibrationSurface ?? ds).widthMm / 2
+          }
+          y={
+            (calibrationSurface ?? ds).positionMm.yMm +
+            (calibrationSurface ?? ds).heightMm / 2 +
+            fontSize * 0.85
+          }
+          fill={calibrationOverflows ? '#dc2626' : '#475569'}
           fontSize={fontSize * 0.85}
           textAnchor="middle"
           fontFamily="monospace"
         >
-          {ds.name} ({ds.widthMm} × {ds.heightMm} mm)
+          {(calibrationSurface ?? ds).name} ({(calibrationSurface ?? ds).widthMm} ×{' '}
+          {(calibrationSurface ?? ds).heightMm} mm)
         </text>
 
         {/* Four genuine ArUco markers */}

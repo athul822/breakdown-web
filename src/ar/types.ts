@@ -127,8 +127,121 @@ export interface ArtworkPlacementData {
 }
 
 /**
- * Complete persisted Stage 1 Advanced AR registration configuration attached
- * to a BreakdownProject (`project.arRegistration`).
+ * Coordinate system metadata stored alongside physical millimetre coordinates.
+ */
+export interface BoardCoordinateSystem {
+  unit: 'mm';
+  origin: 'board-top-left-outer-quiet-zone';
+  xAxis: 'right';
+  yAxis: 'down';
+  description: string;
+}
+
+/**
+ * Verification spans between marker centers (mm) for physical squareness checks.
+ */
+export interface BoardVerificationDistancesMm {
+  horizontalCenterSpanMm: number;
+  verticalCenterSpanMm: number;
+  diagonalCenterSpanMm: number;
+}
+
+/**
+ * Reusable physical ArUco registration board (Stage 1.1+).
+ *
+ * Represents a real physical printed board or set of mounted corner tabs that
+ * can be reused across multiple painting projects. Its `boardId`, marker IDs,
+ * marker dimensions, and marker coordinates MUST NEVER change when another
+ * project references it.
+ */
+export interface ArRegistrationBoard {
+  /** Schema version (2 = reusable board independent of project ID). */
+  schemaVersion: 2;
+  /** Unique persistent physical board identifier (independent of projectId). */
+  boardId: string;
+  /** User-facing board label (e.g., "Studio A4 Rigid Frame"). */
+  name: string;
+  /** Consistent ArUco dictionary family used by all four markers. */
+  dictionary: ArucoDictionaryId;
+  /**
+   * Physical layout mode used when printing this board to A4:
+   * - `integrated-frame`: all 4 markers and frame fit 1:1 on one A4 sheet.
+   * - `detachable-tabs`: full frame exceeds A4; page 1 prints 1:1 detachable tabs
+   *   and page 2 provides the assembly blueprint.
+   */
+  layoutMode: RegistrationLayoutMode;
+  /** Printed registration sheet layout version string (e.g., "1.1"). */
+  sheetVersion: string;
+  /** Outer black marker square side length in mm (identical for all four markers). */
+  markerOuterSizeMm: number;
+  /** Pure-white quiet zone width outside each edge of the black marker square in mm. */
+  quietZoneMm: number;
+  /** Physical gap between the nominal reference surface edge and each marker's inner black border in mm. */
+  markerOffsetFromSurfaceMm: number;
+  /** Explicit coordinate system definition stored alongside numeric coordinates. */
+  coordinateSystem: BoardCoordinateSystem;
+  /** Total outer bounding dimensions of the rigid registration frame in mm. */
+  boardBoundsMm: Size2DMm;
+  /** Nominal reference drawing surface the board frame was laid out around. */
+  referenceSurfaceMm: DrawingSurfaceGeometry;
+  /** Center-to-center marker span and diagonal verification measurements in mm. */
+  verificationDistancesMm: BoardVerificationDistancesMm;
+  /** Exactly four unique ArUco markers ordered clockwise: [TL, TR, BR, BL]. */
+  markers: [RegistrationMarker, RegistrationMarker, RegistrationMarker, RegistrationMarker];
+  /** ISO-8601 timestamp when this physical board was first created. */
+  createdAt: string;
+  /** ISO-8601 timestamp when board metadata (e.g., name) was last updated. */
+  updatedAt: string;
+  /** Optional source project ID when migrated from a legacy Stage 1 registration. */
+  legacySourceProjectId?: string;
+}
+
+/**
+ * Project-specific Advanced AR calibration referencing a reusable physical board.
+ * Stored on `project.arCalibration`.
+ */
+export interface ArProjectCalibration {
+  /** ID of the reusable `ArRegistrationBoard` used by this project. */
+  boardId: string;
+  /** Physical paper/canvas dimensions and position inside the referenced board's coordinate system. */
+  drawingSurface: DrawingSurfaceGeometry;
+  /** Extensibility slot for Stage 2+: artwork transform in physical board millimetres. */
+  artworkPlacement?: ArtworkPlacementData | null;
+  /** Extensibility slot for Stage 2+: camera intrinsic calibration parameters. */
+  calibration?: CameraCalibrationData | null;
+  /** Extensibility slot for Stage 2+: last solved board-to-image homography. */
+  lastHomography?: HomographyData | null;
+  /** ISO-8601 timestamp of the most recent calibration update. */
+  updatedAt: string;
+}
+
+/**
+ * Fit check result when placing a project's drawing paper inside an existing physical board.
+ */
+export interface BoardSurfaceFitResult {
+  fitsInsideBoard: boolean;
+  /** Safe interior clear area strictly inside all four markers and their quiet zones (mm). */
+  clearAreaMm: {
+    xMm: number;
+    yMm: number;
+    widthMm: number;
+    heightMm: number;
+  };
+  /** Positive if the paper width exceeds the board's clear interior width (mm). */
+  overflowWidthMm: number;
+  /** Positive if the paper height exceeds the board's clear interior height (mm). */
+  overflowHeightMm: number;
+  /** Proposed drawing surface centered inside the board's coordinate system. */
+  drawingSurface: DrawingSurfaceGeometry;
+}
+
+/**
+ * Complete persisted Stage 1 legacy project-specific registration configuration.
+ * Retained strictly for backward compatibility with projects created before reusable
+ * boards were introduced. New projects should reference an `ArRegistrationBoard`
+ * via `ArProjectCalibration` instead.
+ *
+ * @deprecated Use `ArRegistrationBoard` + `ArProjectCalibration` for new setups.
  */
 export interface ArRegistrationConfig {
   /** Schema version for future migrations. */
@@ -155,21 +268,11 @@ export interface ArRegistrationConfig {
   /** Clear physical gap between the drawing paper edge and each marker's inner black border in mm. */
   markerOffsetFromSurfaceMm: number;
   /** Explicit coordinate system definition stored alongside numeric coordinates. */
-  coordinateSystem: {
-    unit: 'mm';
-    origin: 'board-top-left-outer-quiet-zone';
-    xAxis: 'right';
-    yAxis: 'down';
-    description: string;
-  };
+  coordinateSystem: BoardCoordinateSystem;
   /** Total outer bounding dimensions of the rigid registration frame in mm. */
   boardBoundsMm: Size2DMm;
   /** Center-to-center marker span and diagonal verification measurements in mm. */
-  verificationDistancesMm: {
-    horizontalCenterSpanMm: number;
-    verticalCenterSpanMm: number;
-    diagonalCenterSpanMm: number;
-  };
+  verificationDistancesMm: BoardVerificationDistancesMm;
   /** Drawing surface physical size and position relative to board origin (0, 0). */
   drawingSurface: DrawingSurfaceGeometry;
   /** Exactly four unique ArUco markers ordered clockwise: [TL, TR, BR, BL]. */

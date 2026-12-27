@@ -21,6 +21,7 @@ import {
 } from 'firebase/firestore';
 import { UnifiedPalette } from '../types/palette';
 import { BreakdownProject } from '../types/project';
+import { ArRegistrationBoard } from '../ar/types';
 import { compressBase64Image } from '../utils/image';
 
 // Load configuration from config JSON
@@ -144,6 +145,10 @@ export const saveProjectToFirestore = async (userId: string, project: BreakdownP
       userId: userId,
     };
 
+    if (project.arCalibration) {
+      payload.arCalibration = project.arCalibration;
+    }
+
     if (project.arRegistration) {
       payload.arRegistration = project.arRegistration;
     }
@@ -190,6 +195,7 @@ export const subscribeToUserProjects = (
           outlineOpacity: data.outlineOpacity,
           outlineThreshold: data.outlineThreshold,
           selectedPaletteId: data.selectedPaletteId,
+          ...(data.arCalibration ? { arCalibration: data.arCalibration } : {}),
           ...(data.arRegistration ? { arRegistration: data.arRegistration } : {}),
         });
       });
@@ -199,6 +205,101 @@ export const subscribeToUserProjects = (
     },
     (error) => {
       console.error('Error listening to projects:', error);
+    }
+  );
+};
+
+// Save a reusable physical AR registration board to Firestore
+export const saveArBoardToFirestore = async (
+  userId: string,
+  board: ArRegistrationBoard
+) => {
+  try {
+    const boardRef = doc(db, 'users', userId, 'arBoards', board.boardId);
+    const payload: Record<string, unknown> = {
+      schemaVersion: board.schemaVersion,
+      boardId: board.boardId,
+      name: board.name,
+      dictionary: board.dictionary,
+      layoutMode: board.layoutMode,
+      sheetVersion: board.sheetVersion,
+      markerOuterSizeMm: board.markerOuterSizeMm,
+      quietZoneMm: board.quietZoneMm,
+      markerOffsetFromSurfaceMm: board.markerOffsetFromSurfaceMm,
+      coordinateSystem: board.coordinateSystem,
+      boardBoundsMm: board.boardBoundsMm,
+      referenceSurfaceMm: board.referenceSurfaceMm,
+      verificationDistancesMm: board.verificationDistancesMm,
+      markers: board.markers,
+      createdAt: board.createdAt,
+      updatedAt: board.updatedAt,
+      userId,
+    };
+    if (board.legacySourceProjectId) {
+      payload.legacySourceProjectId = board.legacySourceProjectId;
+    }
+    await setDoc(boardRef, payload);
+  } catch (error) {
+    console.error('Error saving AR board to Firestore:', error);
+    throw error;
+  }
+};
+
+// Delete a reusable AR registration board from Firestore
+export const deleteArBoardFromFirestore = async (
+  userId: string,
+  boardId: string
+) => {
+  try {
+    const boardRef = doc(db, 'users', userId, 'arBoards', boardId);
+    await deleteDoc(boardRef);
+  } catch (error) {
+    console.error('Error deleting AR board from Firestore:', error);
+    throw error;
+  }
+};
+
+// Real-time synchronization of user's reusable AR registration boards
+export const subscribeToUserArBoards = (
+  userId: string,
+  onBoardsUpdate: (boards: ArRegistrationBoard[]) => void
+) => {
+  const boardsCollection = collection(db, 'users', userId, 'arBoards');
+  return onSnapshot(
+    boardsCollection,
+    (snapshot) => {
+      const boards: ArRegistrationBoard[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        boards.push({
+          schemaVersion: data.schemaVersion,
+          boardId: data.boardId,
+          name: data.name,
+          dictionary: data.dictionary,
+          layoutMode: data.layoutMode,
+          sheetVersion: data.sheetVersion,
+          markerOuterSizeMm: data.markerOuterSizeMm,
+          quietZoneMm: data.quietZoneMm,
+          markerOffsetFromSurfaceMm: data.markerOffsetFromSurfaceMm,
+          coordinateSystem: data.coordinateSystem,
+          boardBoundsMm: data.boardBoundsMm,
+          referenceSurfaceMm: data.referenceSurfaceMm,
+          verificationDistancesMm: data.verificationDistancesMm,
+          markers: data.markers,
+          createdAt: data.createdAt,
+          updatedAt: data.updatedAt,
+          ...(data.legacySourceProjectId
+            ? { legacySourceProjectId: data.legacySourceProjectId }
+            : {}),
+        } as ArRegistrationBoard);
+      });
+      boards.sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+      onBoardsUpdate(boards);
+    },
+    (error) => {
+      console.error('Error listening to AR boards:', error);
     }
   );
 };
