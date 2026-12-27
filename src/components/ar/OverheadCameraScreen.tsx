@@ -30,14 +30,17 @@ import {
 } from 'lucide-react';
 import {
   ArBoardDetectionController,
+  ArDetectionDiagnosticsRecorder,
   ArRegistrationBoard,
   BoardDetectionResult,
   BoardDetectionStatus,
   CameraService,
   CameraServiceState,
   DEFAULT_DETECTION_LOOP_CONFIG,
+  DiagnosticCameraMetadataInput,
   MarkerCornerId,
 } from '../../ar';
+import DiagnosticsPanel from './DiagnosticsPanel';
 
 interface OverheadCameraScreenProps {
   /** The saved reusable physical registration board to recognise. */
@@ -410,9 +413,11 @@ export default function OverheadCameraScreen({
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cameraServiceRef = useRef<CameraService | null>(null);
   const controllerRef = useRef<ArBoardDetectionController | null>(null);
+  const recorderRef = useRef<ArDetectionDiagnosticsRecorder | null>(null);
   const latestResultRef = useRef<BoardDetectionResult | null>(null);
   const lastUiSignatureRef = useRef<string>('');
   const lastUiPushMsRef = useRef<number>(0);
+  const [diagSyncKey, setDiagSyncKey] = useState<string>('');
 
   const [cameraState, setCameraState] = useState<CameraServiceState>({
     status: 'idle',
@@ -447,6 +452,9 @@ export default function OverheadCameraScreen({
     const cameraService = new CameraService();
     cameraServiceRef.current = cameraService;
 
+    const recorder = new ArDetectionDiagnosticsRecorder({ board });
+    recorderRef.current = recorder;
+
     const controller = new ArBoardDetectionController({
       board,
       config: {
@@ -460,6 +468,8 @@ export default function OverheadCameraScreen({
       callbacks: {
         onResult: (result) => {
           latestResultRef.current = result;
+          // O(1) diagnostic recording strictly outside React render cycle
+          recorderRef.current?.recordFrame(result);
 
           // Draw overlay immediately via refs without triggering React re-renders
           const video = videoRef.current;
@@ -491,6 +501,9 @@ export default function OverheadCameraScreen({
       setCameraState(next);
       if (next.activeDeviceId) {
         setSelectedDeviceId(next.activeDeviceId);
+      }
+      if (next.error) {
+        recorderRef.current?.recordCameraError(next.error);
       }
 
       const video = videoRef.current;
@@ -531,11 +544,13 @@ export default function OverheadCameraScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Keep controller synced if caller changes the active board
+  // Keep controller & diagnostics recorder synced if caller changes the active board
   useEffect(() => {
     const controller = controllerRef.current;
     if (!controller) return;
     controller.setBoard(board);
+    recorderRef.current?.setBoard(board);
+    setDiagSyncKey(`${board.boardId}:${Date.now()}`);
     lastUiSignatureRef.current = '';
     latestResultRef.current = null;
     setUiResult(null);
@@ -628,6 +643,31 @@ export default function OverheadCameraScreen({
     if (videoRef.current) videoRef.current.srcObject = null;
     onClose();
   };
+
+  const getCameraMetadata = useCallback((): DiagnosticCameraMetadataInput => {
+    const meta = cameraServiceRef.current?.getTrackMetadata();
+    const cfg = controllerRef.current?.getConfig();
+    const latest = latestResultRef.current;
+    return {
+      label: meta?.label ?? null,
+      deviceId: meta?.deviceId ?? null,
+      videoWidth: latest?.frameWidth || meta?.width || null,
+      videoHeight: latest?.frameHeight || meta?.height || null,
+      processingWidth: latest?.processingFrameWidth ?? null,
+      processingHeight: latest?.processingFrameHeight ?? null,
+      reportedFrameRate: meta?.reportedFrameRate ?? null,
+      facingMode: meta?.facingMode ?? null,
+      mirroredStateObserved:
+        latest?.orientation.orientationStatus === 'mirrored'
+          ? true
+          : latest?.orientation.orientationStatus === 'normal'
+          ? false
+          : null,
+      targetDetectionFps: cfg?.targetFps ?? null,
+      maxDetectionWidth: cfg?.maxDetectionWidth ?? null,
+      enableMirrorFallback: cfg?.enableMirrorFallback ?? null,
+    };
+  }, []);
 
   const statusMeta = useMemo(
     () => getCameraOrDetectionStatusMeta(cameraState, uiResult, isPaused),
@@ -945,6 +985,14 @@ export default function OverheadCameraScreen({
               </div>
             </div>
           </section>
+
+          {/* Stage 2A.2 Diagnostics & Report Export */}
+          <DiagnosticsPanel
+            recorderRef={recorderRef}
+            latestResultRef={latestResultRef}
+            getCameraMetadata={getCameraMetadata}
+            syncKey={diagSyncKey}
+          />
 
           {/* Saved Board Corner Match Table */}
           <section className="space-y-2.5 pb-4 border-b border-slate-800">

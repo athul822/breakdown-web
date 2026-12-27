@@ -14,3 +14,5 @@ export * from './pdfGenerator';
 export * from './cameraTypes';
 export * from './cameraService';
 export * from './markerDetectionService';
+export * from './diagnosticsTypes';
+export * from './diagnosticsService';

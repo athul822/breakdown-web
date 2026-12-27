@@ -20,6 +20,7 @@ import {
   BoardDetectionStatus,
   BoardOrientationAnalysis,
   DetectionLoopConfig,
+  DetectionPassSelection,
   FrameDetectorBackend,
   MatchedBoardMarker,
   MissingBoardMarker,
@@ -441,6 +442,11 @@ export function matchBoardMarkers(params: {
   frameHeight: number;
   processingMs: number;
   usedMirrorPass: boolean;
+  selectedPass?: DetectionPassSelection;
+  processingFrameWidth?: number;
+  processingFrameHeight?: number;
+  detectionScaleX?: number;
+  detectionScaleY?: number;
   stabilityTracker: BoardDetectionStabilityTracker;
   passConflict?: string | null;
   timestampIso?: string;
@@ -453,6 +459,11 @@ export function matchBoardMarkers(params: {
     frameHeight,
     processingMs,
     usedMirrorPass,
+    selectedPass,
+    processingFrameWidth,
+    processingFrameHeight,
+    detectionScaleX,
+    detectionScaleY,
     stabilityTracker,
     passConflict = null,
     timestampIso = new Date().toISOString(),
@@ -584,6 +595,10 @@ export function matchBoardMarkers(params: {
     dictionary: board.dictionary,
     frameWidth,
     frameHeight,
+    ...(processingFrameWidth != null ? { processingFrameWidth } : {}),
+    ...(processingFrameHeight != null ? { processingFrameHeight } : {}),
+    ...(detectionScaleX != null ? { detectionScaleX } : {}),
+    ...(detectionScaleY != null ? { detectionScaleY } : {}),
     detectedMarkers,
     missingMarkers,
     unknownMarkers,
@@ -595,6 +610,8 @@ export function matchBoardMarkers(params: {
     lastDetectedAt,
     processingMs,
     usedMirrorPass,
+    ...(selectedPass ? { selectedPass } : {}),
+    passConflict,
     ...(error ? { error } : {}),
   };
 }
@@ -666,27 +683,35 @@ export function selectBestDetectionPass(
   normalMarkers: RawDetectedMarker[],
   mirrorMarkers: RawDetectedMarker[],
   expectedSet: ReadonlySet<number>
-): { markers: RawDetectedMarker[]; passConflict: string | null } {
+): {
+  markers: RawDetectedMarker[];
+  passConflict: string | null;
+  selectedPass: DetectionPassSelection;
+} {
   const normalIds = getDistinctExpectedIds(normalMarkers, expectedSet);
   const mirrorIds = getDistinctExpectedIds(mirrorMarkers, expectedSet);
   const normalCount = normalIds.length;
   const mirrorCount = mirrorIds.length;
 
   if (normalCount > mirrorCount) {
-    return { markers: normalMarkers, passConflict: null };
+    return { markers: normalMarkers, passConflict: null, selectedPass: 'normal' };
   }
   if (mirrorCount > normalCount) {
-    return { markers: mirrorMarkers, passConflict: null };
+    return { markers: mirrorMarkers, passConflict: null, selectedPass: 'mirrored' };
   }
   if (normalCount === 0) {
-    return {
-      markers: normalMarkers.length > 0 ? normalMarkers : mirrorMarkers,
-      passConflict: null,
-    };
+    if (normalMarkers.length > 0) {
+      return { markers: normalMarkers, passConflict: null, selectedPass: 'normal' };
+    }
+    if (mirrorMarkers.length > 0) {
+      return { markers: mirrorMarkers, passConflict: null, selectedPass: 'mirrored' };
+    }
+    return { markers: [], passConflict: null, selectedPass: 'none' };
   }
 
   return {
     markers: normalMarkers.concat(mirrorMarkers),
+    selectedPass: 'conflict',
     passConflict: `Normal and mirrored detection passes matched an equal number of board markers (${normalCount} vs ${mirrorCount}): normal [${normalIds.join(
       ', '
     )}], mirrored [${mirrorIds.join(', ')}].`,
@@ -768,6 +793,7 @@ export function createJsArucoInlineBackend(ARModule: {
       let selectedMarkers = normalMarkers;
       let passConflict: string | null = null;
       let usedMirrorPass = false;
+      let selectedPass: DetectionPassSelection = normalMarkers.length > 0 ? 'normal' : 'none';
 
       if (enableMirrorFallback && normalMatchedCount < 4) {
         if (!mirrorBuf || mirrorBuf.length < data.length) {
@@ -782,12 +808,14 @@ export function createJsArucoInlineBackend(ARModule: {
         const chosen = selectBestDetectionPass(normalMarkers, mirrorMarkers, expectedSet);
         selectedMarkers = chosen.markers;
         passConflict = chosen.passConflict;
+        selectedPass = chosen.selectedPass;
       }
 
       const end = typeof performance !== 'undefined' ? performance.now() : Date.now();
       return {
         markers: selectedMarkers,
         usedMirrorPass,
+        selectedPass,
         passConflict,
         processingMs: end - start,
       };
@@ -923,6 +951,13 @@ export function createWorkerDetectorBackend(
           entry.resolve({
             markers: Array.isArray(msg.markers) ? msg.markers : [],
             usedMirrorPass: Boolean(msg.usedMirrorPass),
+            selectedPass:
+              msg.selectedPass === 'normal' ||
+              msg.selectedPass === 'mirrored' ||
+              msg.selectedPass === 'conflict' ||
+              msg.selectedPass === 'none'
+                ? msg.selectedPass
+                : undefined,
             passConflict: typeof msg.passConflict === 'string' ? msg.passConflict : null,
             processingMs: typeof msg.processingMs === 'number' ? msg.processingMs : 0,
             ...(typeof msg.error === 'string' ? { error: msg.error } : {}),
@@ -1337,8 +1372,13 @@ export class ArBoardDetectionController {
         rawMarkers: scaledRaw,
         frameWidth: nativeW,
         frameHeight: nativeH,
+        processingFrameWidth: detW,
+        processingFrameHeight: detH,
+        detectionScaleX: scaleX,
+        detectionScaleY: scaleY,
         processingMs: output.processingMs,
         usedMirrorPass: output.usedMirrorPass,
+        selectedPass: output.selectedPass,
         passConflict: output.passConflict,
         stabilityTracker: this.stabilityTracker,
         error: output.error,

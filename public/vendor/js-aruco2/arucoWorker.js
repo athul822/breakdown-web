@@ -112,24 +112,28 @@ function selectDetectionPass(normalMarkers, mirrorMarkers, expectedSet) {
   var mirrorCount = mirrorIds.length;
 
   if (normalCount > mirrorCount) {
-    return { markers: normalMarkers, passConflict: null };
+    return { markers: normalMarkers, passConflict: null, selectedPass: 'normal' };
   }
   if (mirrorCount > normalCount) {
-    return { markers: mirrorMarkers, passConflict: null };
+    return { markers: mirrorMarkers, passConflict: null, selectedPass: 'mirrored' };
   }
   if (normalCount === 0) {
     // Neither pass matched expected board markers: pick whichever has unknown
     // detections without duplicating them across passes.
-    return {
-      markers: normalMarkers.length > 0 ? normalMarkers : mirrorMarkers,
-      passConflict: null,
-    };
+    if (normalMarkers.length > 0) {
+      return { markers: normalMarkers, passConflict: null, selectedPass: 'normal' };
+    }
+    if (mirrorMarkers.length > 0) {
+      return { markers: mirrorMarkers, passConflict: null, selectedPass: 'mirrored' };
+    }
+    return { markers: [], passConflict: null, selectedPass: 'none' };
   }
 
   // Equal non-zero expected marker counts in both normal and mirrored passes:
   // genuinely contradictory orientations — do not silently guess.
   return {
     markers: normalMarkers.concat(mirrorMarkers),
+    selectedPass: 'conflict',
     passConflict:
       'Normal and mirrored detection passes matched an equal number of board markers (' +
       normalCount +
@@ -218,6 +222,7 @@ self.onmessage = function (event) {
       var selectedMarkers = normalMarkers;
       var passConflict = null;
       var usedMirrorPass = false;
+      var selectedPass = normalMarkers.length > 0 ? 'normal' : 'none';
 
       // Only run the mirrored fallback pass when fewer than 4 expected board markers
       // are visible in the normal orientation.
@@ -231,6 +236,7 @@ self.onmessage = function (event) {
         var chosen = selectDetectionPass(normalMarkers, mirrorMarkers, expectedSet);
         selectedMarkers = chosen.markers;
         passConflict = chosen.passConflict;
+        selectedPass = chosen.selectedPass;
       }
 
       var end = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
@@ -241,6 +247,7 @@ self.onmessage = function (event) {
         height: height,
         markers: selectedMarkers,
         usedMirrorPass: usedMirrorPass,
+        selectedPass: selectedPass,
         passConflict: passConflict,
         processingMs: end - start,
       });
@@ -252,6 +259,7 @@ self.onmessage = function (event) {
         error: err && err.message ? err.message : String(err),
         markers: [],
         usedMirrorPass: false,
+        selectedPass: 'none',
         passConflict: null,
         processingMs: errEnd - start,
       });

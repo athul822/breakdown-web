@@ -15,6 +15,7 @@ import {
   CameraServiceError,
   CameraServiceState,
   CameraStartOptions,
+  CameraTrackMetadata,
 } from './cameraTypes';
 
 export interface MediaDevicesLike {
@@ -184,6 +185,58 @@ export class CameraService {
 
   public getState(): CameraServiceState {
     return { ...this.state, devices: [...this.state.devices] };
+  }
+
+  /**
+   * Read metadata from the active video track (distinguishing unavailable values as `null`
+   * rather than `0`). Note: `reportedFrameRate` comes from `track.getSettings()` and is
+   * NOT a measured capture FPS.
+   */
+  public getTrackMetadata(): CameraTrackMetadata {
+    const track = this.attachedTrack ?? this.state.stream?.getVideoTracks()?.[0] ?? null;
+    let width: number | null = this.state.resolution?.width ?? null;
+    let height: number | null = this.state.resolution?.height ?? null;
+    let reportedFrameRate: number | null = null;
+    let facingMode: string | null = null;
+    let deviceId: string | null = this.state.activeDeviceId;
+    let label: string | null = this.state.activeDeviceLabel;
+
+    if (track) {
+      if (!label && track.label?.trim()) {
+        label = track.label.trim();
+      }
+      if (typeof track.getSettings === 'function') {
+        try {
+          const settings = track.getSettings();
+          if (typeof settings.width === 'number' && Number.isFinite(settings.width) && settings.width > 0) {
+            width = settings.width;
+          }
+          if (typeof settings.height === 'number' && Number.isFinite(settings.height) && settings.height > 0) {
+            height = settings.height;
+          }
+          if (typeof settings.frameRate === 'number' && Number.isFinite(settings.frameRate) && settings.frameRate > 0) {
+            reportedFrameRate = settings.frameRate;
+          }
+          if (typeof settings.facingMode === 'string' && settings.facingMode.trim()) {
+            facingMode = settings.facingMode.trim();
+          }
+          if (typeof settings.deviceId === 'string' && settings.deviceId.trim()) {
+            deviceId = settings.deviceId.trim();
+          }
+        } catch {
+          // Leave unavailable fields as null
+        }
+      }
+    }
+
+    return {
+      label: label || null,
+      deviceId: deviceId || null,
+      width,
+      height,
+      reportedFrameRate,
+      facingMode,
+    };
   }
 
   public subscribe(listener: StateListener): () => void {

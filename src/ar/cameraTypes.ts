@@ -89,9 +89,23 @@ export interface RawDetectedMarker {
   mirrored: boolean;
 }
 
+export interface CameraTrackMetadata {
+  label: string | null;
+  deviceId: string | null;
+  width: number | null;
+  height: number | null;
+  /** Frame rate reported by MediaStreamTrack.getSettings() (NOT measured capture FPS). */
+  reportedFrameRate: number | null;
+  facingMode: string | null;
+}
+
+export type DetectionPassSelection = 'normal' | 'mirrored' | 'conflict' | 'none';
+
 export interface RawDetectionFrameOutput {
   markers: RawDetectedMarker[];
   usedMirrorPass: boolean;
+  /** Which detection pass supplied the returned markers. */
+  selectedPass?: DetectionPassSelection;
   processingMs: number;
   /** Non-null when normal and mirrored passes produced equally strong contradictory matches. */
   passConflict?: string | null;
@@ -217,6 +231,13 @@ export interface BoardDetectionResult {
   /** Frame dimensions in native camera video pixels. */
   frameWidth: number;
   frameHeight: number;
+  /** Working frame dimensions fed to js-aruco2 before scaling corners back to native video pixels. */
+  processingFrameWidth?: number;
+  processingFrameHeight?: number;
+  /** Scale factor applied to map detector X coordinates to native video pixels (frameWidth / processingFrameWidth). */
+  detectionScaleX?: number;
+  /** Scale factor applied to map detector Y coordinates to native video pixels (frameHeight / processingFrameHeight). */
+  detectionScaleY?: number;
   /** Markers matched to the selected saved board's IDs and semantic corners. */
   detectedMarkers: MatchedBoardMarker[];
   /** Selected board markers not currently detected. */
@@ -239,6 +260,10 @@ export interface BoardDetectionResult {
   processingMs: number;
   /** True when the detector ran the horizontally mirrored fallback pass. */
   usedMirrorPass: boolean;
+  /** Which pass supplied the matched/returned markers ('normal' | 'mirrored' | 'conflict' | 'none'). */
+  selectedPass?: DetectionPassSelection;
+  /** Non-null when normal and mirrored passes produced equally strong contradictory matches. */
+  passConflict?: string | null;
   /** Non-fatal frame error message if the detector encountered a transient failure. */
   error?: string;
 }
