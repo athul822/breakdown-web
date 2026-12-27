@@ -16,7 +16,15 @@ import ProjectManager from '../components/ProjectManager';
 import TraceMode, { TraceSetup } from '../components/TraceMode';
 import AdvancedArSetupModal from '../components/ar/AdvancedArSetupModal';
 import { BreakdownProject } from '../types/project';
-import { ArRegistrationBoard } from '../ar/types';
+import { ArRegistrationBoard, ArRegistrationConfig } from '../ar/types';
+import {
+  AtomicBoardRequest,
+  createLocalArBoardAtomic,
+  deleteLocalArBoardSafe,
+  isValidArBoardRecord,
+  readLocalArBoards,
+  saveMigratedLocalArBoardAtomic,
+} from '../ar/allocation';
 
 import { loadImage, resizeImageToCanvas, compressBase64Image, LAB, rgbToLab, hexToRgb, labToRgb, rgbToHex } from '../utils/image';
 import { renderHighResBreakdownCanvas } from '../utils/kmeans';
@@ -57,7 +65,9 @@ import {
   deleteProjectFromFirestore,
   subscribeToUserProjects,
   saveArBoardToFirestore,
-  deleteArBoardFromFirestore,
+  createArBoardAtomicInFirestore,
+  saveMigratedArBoardAtomicInFirestore,
+  deleteArBoardSafelyFromFirestore,
   subscribeToUserArBoards
 } from '../lib/firebase';
 
@@ -116,6 +126,7 @@ export default function Home() {
   // Breakdown Projects States
   const [projects, setProjects] = useState<BreakdownProject[]>([]);
   const [arBoards, setArBoards] = useState<ArRegistrationBoard[]>([]);
+  const [localArLoaded, setLocalArLoaded] = useState<boolean>(false);
   const [showHomeProjectManager, setShowHomeProjectManager] = useState<boolean>(false);
   const [activeProject, setActiveProject] = useState<BreakdownProject | null>(null);
   const [showAdvancedArSetup, setShowAdvancedArSetup] = useState<boolean>(false);
@@ -163,20 +174,18 @@ export default function Home() {
         }
 
         try {
-          const savedBoards = localStorage.getItem('paint_breakdown_ar_boards');
-          if (savedBoards) {
-            const localBoards: ArRegistrationBoard[] = JSON.parse(savedBoards);
-            if (localBoards.length > 0) {
-              console.log('Syncing local AR boards to Firestore for logged-in user:', u.uid);
-              for (const b of localBoards) {
-                await saveArBoardToFirestore(u.uid, b);
-              }
-              localStorage.removeItem('paint_breakdown_ar_boards');
+          const localBoards = readLocalArBoards(localStorage);
+          if (localBoards.length > 0) {
+            console.log('Syncing local AR boards to Firestore for logged-in user:', u.uid);
+            for (const b of localBoards) {
+              await saveMigratedArBoardAtomicInFirestore(u.uid, b);
             }
+            localStorage.removeItem('paint_breakdown_ar_boards');
           }
         } catch (err) {
           console.error('Failed to sync local AR boards to Firestore:', err);
         }
+        setLocalArLoaded(false);
       } else {
         // Logged out: load from localStorage
         try {
@@ -193,12 +202,8 @@ export default function Home() {
           setProjects([]);
         }
 
-        try {
-          const savedBoards = localStorage.getItem('paint_breakdown_ar_boards');
-          setArBoards(savedBoards ? JSON.parse(savedBoards) : []);
-        } catch {
-          setArBoards([]);
-        }
+        setArBoards(readLocalArBoards(localStorage));
+        setLocalArLoaded(true);
       }
     });
     return () => unsubscribeAuth();
@@ -253,16 +258,17 @@ export default function Home() {
     }
   }, [projects, user]);
 
-  // Sync reusable AR boards to localStorage ONLY if NOT logged in
+  // Sync reusable AR boards to localStorage ONLY when logged out AND initial load finished
+  // (avoids overwriting persisted boards with [] on initial mount before auth resolves)
   useEffect(() => {
-    if (!user) {
+    if (!user && localArLoaded) {
       try {
         localStorage.setItem('paint_breakdown_ar_boards', JSON.stringify(arBoards));
       } catch (err) {
         console.warn('Failed to save AR boards to localStorage:', err);
       }
     }
-  }, [arBoards, user]);
+  }, [arBoards, user, localArLoaded]);
 
   // Handle addition, modification, or deletion of custom palettes
   const handlePalettesChange = async (updated: UnifiedPalette[]) => {
@@ -315,8 +321,29 @@ export default function Home() {
     }
   };
 
-  // Save Advanced AR registration changes without switching studio activeProject if editing a gallery project
+  // Save Advanced AR project calibration — commits persistence BEFORE updating React state
+  // so failed Firestore/localStorage writes never leave falsely saved UI state.
   const handleSaveArProject = async (project: BreakdownProject) => {
+    if (user) {
+      try {
+        await saveProjectToFirestore(user.uid, project);
+      } catch (err) {
+        console.error('Failed to save Advanced AR registration to Firestore:', err);
+        throw err;
+      }
+    } else {
+      const nextProjects = (() => {
+        const index = projects.findIndex((p) => p.id === project.id);
+        if (index >= 0) {
+          const next = [...projects];
+          next[index] = project;
+          return next;
+        }
+        return [project, ...projects];
+      })();
+      localStorage.setItem('paint_breakdown_projects', JSON.stringify(nextProjects));
+    }
+
     setProjects((prev) => {
       const index = prev.findIndex((p) => p.id === project.id);
       if (index >= 0) {
@@ -331,19 +358,72 @@ export default function Home() {
       setActiveProject(project);
     }
     setArTargetProject(project);
-
-    if (user) {
-      try {
-        await saveProjectToFirestore(user.uid, project);
-      } catch (err) {
-        console.error('Failed to save Advanced AR registration to Firestore:', err);
-        throw err;
-      }
-    }
   };
 
-  // Save a reusable physical AR registration board (local or Firestore)
+  // Atomically allocate marker IDs and persist a new reusable physical AR board
+  const handleCreateArBoard = async (
+    request: AtomicBoardRequest
+  ): Promise<ArRegistrationBoard> => {
+    let created: ArRegistrationBoard;
+    if (user) {
+      created = await createArBoardAtomicInFirestore(user.uid, request);
+    } else {
+      const legacyRegistrations = projects
+        .map((p) => p.arRegistration)
+        .filter((r): r is ArRegistrationConfig => Boolean(r));
+      created = await createLocalArBoardAtomic(request, legacyRegistrations, localStorage);
+    }
+
+    setArBoards((prev) => {
+      if (prev.some((b) => b.boardId === created.boardId)) {
+        return prev;
+      }
+      return [created, ...prev];
+    });
+    return created;
+  };
+
+  // Safely import a migrated legacy Stage 1 board without overwriting existing valid boards
+  const handleImportLegacyArBoard = async (
+    board: ArRegistrationBoard
+  ): Promise<ArRegistrationBoard> => {
+    let saved: ArRegistrationBoard;
+    if (user) {
+      saved = await saveMigratedArBoardAtomicInFirestore(user.uid, board);
+    } else {
+      saved = await saveMigratedLocalArBoardAtomic(board, localStorage);
+    }
+
+    setArBoards((prev) => {
+      if (prev.some((b) => b.boardId === saved.boardId)) {
+        return prev;
+      }
+      return [saved, ...prev];
+    });
+    return saved;
+  };
+
+  // Save/update an existing reusable physical AR registration board (local or Firestore)
   const handleSaveArBoard = async (board: ArRegistrationBoard) => {
+    if (!isValidArBoardRecord(board)) {
+      throw new Error('Cannot save invalid AR registration board data.');
+    }
+
+    if (user) {
+      await saveArBoardToFirestore(user.uid, board);
+    } else {
+      const nextBoards = (() => {
+        const idx = arBoards.findIndex((b) => b.boardId === board.boardId);
+        if (idx >= 0) {
+          const next = [...arBoards];
+          next[idx] = board;
+          return next;
+        }
+        return [board, ...arBoards];
+      })();
+      localStorage.setItem('paint_breakdown_ar_boards', JSON.stringify(nextBoards));
+    }
+
     setArBoards((prev) => {
       const idx = prev.findIndex((b) => b.boardId === board.boardId);
       if (idx >= 0) {
@@ -351,31 +431,19 @@ export default function Home() {
         next[idx] = board;
         return next;
       }
-      return [...prev, board];
+      return [board, ...prev];
     });
-
-    if (user) {
-      try {
-        await saveArBoardToFirestore(user.uid, board);
-      } catch (err) {
-        console.error('Failed to save AR board to Firestore:', err);
-        throw err;
-      }
-    }
   };
 
-  // Delete a reusable physical AR registration board (local or Firestore)
+  // Safely delete an unreferenced reusable AR board (blocks if any project references it)
   const handleDeleteArBoard = async (boardId: string) => {
-    setArBoards((prev) => prev.filter((b) => b.boardId !== boardId));
-
     if (user) {
-      try {
-        await deleteArBoardFromFirestore(user.uid, boardId);
-      } catch (err) {
-        console.error('Failed to delete AR board from Firestore:', err);
-        throw err;
-      }
+      await deleteArBoardSafelyFromFirestore(user.uid, boardId);
+    } else {
+      await deleteLocalArBoardSafe(boardId, projects, localStorage);
     }
+
+    setArBoards((prev) => prev.filter((b) => b.boardId !== boardId));
   };
 
   const handleOpenAdvancedArForProject = (project: BreakdownProject | null) => {
@@ -1702,6 +1770,8 @@ export default function Home() {
             selectedPaletteId,
           }}
           isCloudSynced={!!user}
+          onCreateBoard={handleCreateArBoard}
+          onImportLegacyBoard={handleImportLegacyArBoard}
           onSaveBoard={handleSaveArBoard}
           onDeleteBoard={handleDeleteArBoard}
           onSaveProject={handleSaveArProject}

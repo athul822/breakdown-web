@@ -7,6 +7,7 @@ export * from './types';
 export * from './markerService';
 export * from './geometry';
 export * from './validation';
+export * from './allocation';
 export * from './boardService';
 export * from './registrationService';
 export * from './pdfGenerator';

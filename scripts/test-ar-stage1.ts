@@ -13,6 +13,8 @@ import {
   A4_INTEGRATED_USABLE_AREA_MM,
   A4_SHEET_MM,
   DEFAULT_MARKER_OUTER_SIZE_MM,
+  LOCAL_AR_BOARDS_KEY,
+  LOCAL_AR_META_KEY,
   PAPER_SIZE_PRESETS,
   allocateUniqueMarkerIds,
   canFitIntegratedOnA4,
@@ -21,19 +23,28 @@ import {
   computeBoardInteriorClearArea,
   computeBoardQuietZoneMm,
   computeSurfacePlacementOnBoard,
+  createLocalArBoardAtomic,
   createProjectCalibration,
   createRegistrationBoard,
   createRegistrationConfig,
+  deleteLocalArBoardSafe,
+  findProjectsReferencingBoard,
   generateBoardPdfDocument,
   generateMarkerMatrix,
   generateMarkerSvg,
   generateRegistrationPdfDocument,
+  isValidArBoardRecord,
   migrateLegacyRegistrationToBoardAndCalibration,
+  readLocalArBoards,
+  readLocalArMeta,
+  reserveNextBoardAndLedger,
+  saveMigratedLocalArBoardAtomic,
   validateBoard,
   validateMarkerIds,
   validateProjectCalibration,
   validateRegistrationConfig,
 } from '../src/ar';
+import type { ArDictionaryLedger } from '../src/ar/allocation';
 import type { ArRegistrationBoard } from '../src/ar/types';
 
 const require = createRequire(import.meta.url);
@@ -656,4 +667,496 @@ test('PDF generator produces exact 210×297 mm A4 PDFs for integrated A6 compact
   }
 });
 
-console.log(`\nTotal passed: ${passed}`);
+// ---------------------------------------------------------------------------
+// 7. Stage 1.2 — Concurrency, Rollback, Deletion Protection, Integrity & Extended Detector Tests
+// ---------------------------------------------------------------------------
+
+/** Minimal in-memory Storage mock supporting failure injection. */
+function createMemoryStorage(options?: { failOnKey?: string }): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      if (options?.failOnKey === key) {
+        throw new Error(`Simulated QuotaExceededError on ${key}`);
+      }
+      map.set(key, String(value));
+    },
+  };
+}
+
+/**
+ * Simple bilinear downscale + contrast reduction simulating a fixed overhead camera
+ * capturing a printed board at lower resolution and softer ink/paper contrast.
+ */
+function downscaleAndLowerContrast(
+  src: { width: number; height: number; data: Uint8ClampedArray },
+  targetSize: number,
+  blackLevel: number = 38,
+  whiteLevel: number = 228
+): { width: number; height: number; data: Uint8ClampedArray } {
+  const out = new Uint8ClampedArray(targetSize * targetSize * 4);
+  const scaleX = (src.width - 1) / (targetSize - 1);
+  const scaleY = (src.height - 1) / (targetSize - 1);
+
+  for (let y = 0; y < targetSize; y++) {
+    const sy = y * scaleY;
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(src.height - 1, y0 + 1);
+    const fy = sy - y0;
+    for (let x = 0; x < targetSize; x++) {
+      const sx = x * scaleX;
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(src.width - 1, x0 + 1);
+      const fx = sx - x0;
+
+      const sample = (px: number, py: number) => src.data[(py * src.width + px) * 4];
+      const top = sample(x0, y0) * (1 - fx) + sample(x1, y0) * fx;
+      const bot = sample(x0, y1) * (1 - fx) + sample(x1, y1) * fx;
+      const gray01 = (top * (1 - fy) + bot * fy) / 255;
+      const mapped = Math.round(blackLevel + gray01 * (whiteLevel - blackLevel));
+
+      const idx = (y * targetSize + x) * 4;
+      out[idx] = mapped;
+      out[idx + 1] = mapped;
+      out[idx + 2] = mapped;
+      out[idx + 3] = 255;
+    }
+  }
+  return { width: targetSize, height: targetSize, data: out };
+}
+
+let asyncPassed = 0;
+async function testAsync(name: string, fn: () => Promise<void>) {
+  try {
+    await fn();
+    asyncPassed++;
+    console.log(`PASS  ${name}`);
+  } catch (err: any) {
+    console.error(`FAIL  ${name}`);
+    console.error(err);
+    process.exitCode = 1;
+  }
+}
+
+async function runStage12Tests() {
+  await testAsync(
+    'Concurrent board allocations under optimistic-concurrency transactions produce zero duplicate marker or board IDs',
+    async () => {
+      // Simulate Firestore optimistic concurrency on arMeta/{dictionary} + arBoards/{boardId}
+      let version = 0;
+      let ledger: ArDictionaryLedger | null = null;
+      const savedBoards = new Map<string, ArRegistrationBoard>();
+
+      async function runSimulatedTransaction(tabName: string): Promise<ArRegistrationBoard> {
+        for (let attempt = 0; attempt < 40; attempt++) {
+          const readVersion = version;
+          const snapshotLedger = ledger ? JSON.parse(JSON.stringify(ledger)) : null;
+
+          // Yield asynchronously to force real interleaving across competing tabs
+          await new Promise((r) => setTimeout(r, attempt % 3 === 0 ? 2 : 1));
+
+          const { board, nextLedger } = reserveNextBoardAndLedger({
+            request: {
+              name: tabName,
+              dictionary: 'ARUCO_MIP_36h12',
+              paperPresetId: 'A4',
+              orientation: 'portrait',
+            },
+            currentLedger: snapshotLedger,
+          });
+
+          if (readVersion !== version || savedBoards.has(board.boardId)) {
+            // Conflict — retry with fresh ledger snapshot
+            continue;
+          }
+
+          // Atomic commit
+          ledger = nextLedger;
+          savedBoards.set(board.boardId, board);
+          version++;
+          return board;
+        }
+        throw new Error(`Exceeded transaction retries for ${tabName}`);
+      }
+
+      const results = await Promise.all(
+        Array.from({ length: 16 }, (_, i) => runSimulatedTransaction(`Concurrent Tab ${i + 1}`))
+      );
+
+      assert.equal(results.length, 16);
+      assert.equal(savedBoards.size, 16);
+
+      const allMarkerIds = results.flatMap((b) => b.markers.map((m) => m.id));
+      assert.equal(allMarkerIds.length, 64);
+      assert.equal(new Set(allMarkerIds).size, 64, 'Duplicate marker IDs detected across concurrent allocations!');
+      assert.equal(new Set(results.map((b) => b.boardId)).size, 16, 'Duplicate board IDs detected!');
+
+      assert.ok(ledger !== null);
+      const committedLedger = ledger as ArDictionaryLedger;
+      assert.equal(committedLedger.usedMarkerIds.length, 64);
+      assert.equal(committedLedger.usedBoardIds.length, 16);
+    }
+  );
+
+  await testAsync(
+    'createLocalArBoardAtomic rolls back ledger cleanly and throws when board list write fails',
+    async () => {
+      const failingStorage = createMemoryStorage({ failOnKey: LOCAL_AR_BOARDS_KEY });
+
+      await assert.rejects(
+        () =>
+          createLocalArBoardAtomic(
+            { name: 'Should Fail Board', dictionary: 'ARUCO_MIP_36h12', paperPresetId: 'A4' },
+            [],
+            failingStorage
+          ),
+        /Simulated QuotaExceededError/
+      );
+
+      assert.equal(failingStorage.getItem(LOCAL_AR_BOARDS_KEY), null);
+      assert.equal(failingStorage.getItem(LOCAL_AR_META_KEY), null, 'Ledger must be rolled back on failure');
+    }
+  );
+
+  test('reserveNextBoardAndLedger handles dictionary capacity exhaustion without mutating ledger', () => {
+    const ledger: ArDictionaryLedger = {
+      dictionary: 'ARUCO_MIP_36h12',
+      usedMarkerIds: Array.from({ length: 248 }, (_, i) => i),
+      usedBoardIds: ['PB-AR-FULL-TEST'],
+      updatedAt: '2026-12-27T01:00:00.000Z',
+    };
+    const snapshot = JSON.stringify(ledger);
+
+    assert.throws(() =>
+      reserveNextBoardAndLedger({
+        request: { name: 'Overflow Board', dictionary: 'ARUCO_MIP_36h12', paperPresetId: 'A4' },
+        currentLedger: ledger,
+      })
+    );
+
+    assert.equal(JSON.stringify(ledger), snapshot);
+  });
+
+  await testAsync(
+    'deleteLocalArBoardSafe blocks deletion of referenced boards (calibration & legacy) and keeps deleted IDs reserved',
+    async () => {
+      const storage = createMemoryStorage();
+      const boardA = await createLocalArBoardAtomic(
+        { name: 'Board A', dictionary: 'ARUCO_MIP_36h12', paperPresetId: 'A4' },
+        [],
+        storage
+      );
+      const boardB = await createLocalArBoardAtomic(
+        { name: 'Board B', dictionary: 'ARUCO_MIP_36h12', paperPresetId: 'A4' },
+        [],
+        storage
+      );
+
+      const projects = [
+        {
+          id: 'p-1',
+          name: 'Portrait Study',
+          arCalibration: { boardId: boardA.boardId },
+        },
+        {
+          id: 'p-2',
+          name: 'Legacy Sketch',
+          arRegistration: { boardId: boardA.boardId },
+        },
+      ];
+
+      // Reference detection finds both calibration and legacy references
+      const refs = findProjectsReferencingBoard(boardA.boardId, projects);
+      assert.equal(refs.length, 2);
+      assert.equal(refs[0].source, 'calibration');
+      assert.equal(refs[1].source, 'legacy');
+
+      // Deleting referenced board A must throw and name dependent projects
+      await assert.rejects(
+        () => deleteLocalArBoardSafe(boardA.boardId, projects, storage),
+        (err: any) =>
+          err instanceof Error &&
+          err.message.includes('Portrait Study') &&
+          err.message.includes('Legacy Sketch')
+      );
+      assert.equal(readLocalArBoards(storage).length, 2);
+
+      // Deleting unreferenced board B succeeds
+      const deletedMarkerIds = new Set(boardB.markers.map((m) => m.id));
+      await deleteLocalArBoardSafe(boardB.boardId, projects, storage);
+      const afterDeleteBoards = readLocalArBoards(storage);
+      assert.equal(afterDeleteBoards.length, 1);
+      assert.equal(afterDeleteBoards[0].boardId, boardA.boardId);
+
+      // Ledger MUST retain deleted board B's marker IDs and boardId
+      const metaAfterDelete = readLocalArMeta(storage);
+      const mipLedger = metaAfterDelete['ARUCO_MIP_36h12'];
+      assert.ok(mipLedger);
+      assert.ok(mipLedger.usedBoardIds.includes(boardB.boardId));
+      for (const id of deletedMarkerIds) {
+        assert.ok(mipLedger.usedMarkerIds.includes(id));
+      }
+
+      // Creating Board C must NOT reuse deleted Board B's marker IDs or boardId
+      const boardC = await createLocalArBoardAtomic(
+        { name: 'Board C', dictionary: 'ARUCO_MIP_36h12', paperPresetId: 'A4' },
+        [],
+        storage
+      );
+      assert.notEqual(boardC.boardId, boardB.boardId);
+      for (const m of boardC.markers) {
+        assert.equal(
+          deletedMarkerIds.has(m.id),
+          false,
+          `New board C illegally reused deleted board B's marker ID ${m.id}`
+        );
+      }
+    }
+  );
+
+  await testAsync(
+    'Data integrity guards reject malformed records, survive corrupted localStorage, and preserve existing boards on legacy import',
+    async () => {
+      const storage = createMemoryStorage();
+      const validBoard = createRegistrationBoard({
+        name: 'Valid Board',
+        boardId: 'PB-AR-INTG-0001',
+        dictionary: 'ARUCO_MIP_36h12',
+        paperPresetId: 'A4',
+        createdAt: '2026-12-27T01:00:00.000Z',
+      });
+
+      // Invalid variants rejected by isValidArBoardRecord
+      assert.equal(isValidArBoardRecord(null), false);
+      assert.equal(isValidArBoardRecord({}), false);
+      assert.equal(isValidArBoardRecord({ ...validBoard, schemaVersion: 1 }), false);
+      assert.equal(isValidArBoardRecord({ ...validBoard, name: '   ' }), false);
+      assert.equal(isValidArBoardRecord({ ...validBoard, markers: validBoard.markers.slice(0, 3) }), false);
+      assert.equal(isValidArBoardRecord({ ...validBoard, layoutMode: 'integrated-frame' }), false);
+      assert.equal(isValidArBoardRecord(validBoard), true);
+
+      // Corrupted JSON does not crash readLocalArBoards
+      storage.setItem(LOCAL_AR_BOARDS_KEY, '{not valid json');
+      assert.deepEqual(readLocalArBoards(storage), []);
+
+      // Mixed array filters out corrupted entries and keeps valid ones
+      storage.setItem(
+        LOCAL_AR_BOARDS_KEY,
+        JSON.stringify([validBoard, { bad: true }, { ...validBoard, markers: [] }])
+      );
+      const parsed = readLocalArBoards(storage);
+      assert.equal(parsed.length, 1);
+      assert.equal(parsed[0].boardId, validBoard.boardId);
+
+      // saveMigratedLocalArBoardAtomic does NOT overwrite an existing valid board
+      const conflictingCopy: ArRegistrationBoard = {
+        ...validBoard,
+        name: 'Should Not Overwrite',
+      };
+      const returned = await saveMigratedLocalArBoardAtomic(conflictingCopy, storage);
+      assert.equal(returned.name, 'Valid Board');
+
+      // Importing a brand-new legacy board saves it AND reserves its marker IDs in the ledger
+      const legacy = createRegistrationConfig({
+        projectId: 'legacy-proj-mig',
+        dictionary: 'ARUCO_4X4_250',
+        paperPresetId: 'A4',
+        createdAt: '2026-04-01T00:00:00.000Z',
+      });
+      const { board: migrated } = migrateLegacyRegistrationToBoardAndCalibration(legacy, 'Legacy A4');
+      await saveMigratedLocalArBoardAtomic(migrated, storage);
+      const meta = readLocalArMeta(storage)['ARUCO_4X4_250'];
+      assert.ok(meta);
+      assert.ok(meta.usedBoardIds.includes(migrated.boardId));
+      for (const m of migrated.markers) {
+        assert.ok(meta.usedMarkerIds.includes(m.id));
+      }
+    }
+  );
+
+  test('Stage 1.2 required PDF & geometry matrix (A6 compact/detachable, A5 min-15mm fallback, A4 fallback/detachable, A3 landscape, max 48mm tabs)', () => {
+    // Verify A5 cannot fit integrated on A4 even at minimum 15mm markers
+    const q15 = computeBoardQuietZoneMm(15);
+    const g15 = computeBoardGapMm(q15);
+    const a5MinBounds = computeBoardBounds(148, 210, 15, q15, g15);
+    assert.equal(canFitIntegratedOnA4(a5MinBounds), false);
+
+    const configs: Array<{
+      name: string;
+      paperPresetId: 'A6' | 'A5' | 'A4' | 'A3';
+      orientation: 'portrait' | 'landscape';
+      markerOuterSizeMm: number;
+      requestedLayoutMode: 'integrated-frame' | 'detachable-tabs';
+      expectedLayoutMode: 'integrated-frame' | 'detachable-tabs';
+    }> = [
+      {
+        name: 'A6 Compact Integrated',
+        paperPresetId: 'A6',
+        orientation: 'portrait',
+        markerOuterSizeMm: 28,
+        requestedLayoutMode: 'integrated-frame',
+        expectedLayoutMode: 'integrated-frame',
+      },
+      {
+        name: 'A6 Detachable 32mm',
+        paperPresetId: 'A6',
+        orientation: 'portrait',
+        markerOuterSizeMm: 32,
+        requestedLayoutMode: 'integrated-frame',
+        expectedLayoutMode: 'detachable-tabs',
+      },
+      {
+        name: 'A5 Integrated Attempt Min 15mm',
+        paperPresetId: 'A5',
+        orientation: 'portrait',
+        markerOuterSizeMm: 15,
+        requestedLayoutMode: 'integrated-frame',
+        expectedLayoutMode: 'detachable-tabs',
+      },
+      {
+        name: 'A5 Detachable 32mm',
+        paperPresetId: 'A5',
+        orientation: 'portrait',
+        markerOuterSizeMm: 32,
+        requestedLayoutMode: 'detachable-tabs',
+        expectedLayoutMode: 'detachable-tabs',
+      },
+      {
+        name: 'A4 Integrated Attempt 32mm',
+        paperPresetId: 'A4',
+        orientation: 'portrait',
+        markerOuterSizeMm: 32,
+        requestedLayoutMode: 'integrated-frame',
+        expectedLayoutMode: 'detachable-tabs',
+      },
+      {
+        name: 'A4 Detachable Max 48mm',
+        paperPresetId: 'A4',
+        orientation: 'portrait',
+        markerOuterSizeMm: 48,
+        requestedLayoutMode: 'detachable-tabs',
+        expectedLayoutMode: 'detachable-tabs',
+      },
+      {
+        name: 'A3 Landscape Detachable 40mm',
+        paperPresetId: 'A3',
+        orientation: 'landscape',
+        markerOuterSizeMm: 40,
+        requestedLayoutMode: 'detachable-tabs',
+        expectedLayoutMode: 'detachable-tabs',
+      },
+    ];
+
+    for (const cfg of configs) {
+      const board = createRegistrationBoard({
+        name: cfg.name,
+        paperPresetId: cfg.paperPresetId,
+        orientation: cfg.orientation,
+        markerOuterSizeMm: cfg.markerOuterSizeMm,
+        requestedLayoutMode: cfg.requestedLayoutMode,
+        createdAt: '2026-12-27T01:00:00.000Z',
+      });
+      assert.equal(board.layoutMode, cfg.expectedLayoutMode, `${cfg.name} layoutMode mismatch`);
+      assert.equal(validateBoard(board).valid, true, `${cfg.name} failed validation`);
+
+      // Ensure detachable tab box fits inside A4 2x2 quadrant (90 x 99.5 mm)
+      if (board.layoutMode === 'detachable-tabs') {
+        const footprint = board.markerOuterSizeMm + 2 * board.quietZoneMm;
+        const datumPad = Math.min(Math.max(board.markerOffsetFromSurfaceMm - board.quietZoneMm, 0) + 5, 10);
+        const tabW = footprint + datumPad + 6;
+        const tabH = footprint + datumPad + 14;
+        assert.ok(tabW <= 90, `${cfg.name}: tabW ${tabW}mm exceeds 90mm quadrant`);
+        assert.ok(tabH <= 99.5, `${cfg.name}: tabH ${tabH}mm exceeds 99.5mm quadrant`);
+      }
+
+      const pdf = generateBoardPdfDocument(board);
+      assert.equal(pdf.pageCount, 2, `${cfg.name}: expected 2 PDF pages`);
+      assert.ok(Math.abs(pdf.pageWidthMm - 210) < 0.05);
+      assert.ok(Math.abs(pdf.pageHeightMm - 297) < 0.05);
+      const raw = new Uint8Array(pdf.doc.output('arraybuffer'));
+      const text = new TextDecoder('latin1').decode(raw);
+      assert.ok(
+        text.includes('/MediaBox [0 0 595.28 841.89]') ||
+          text.includes('/MediaBox [0 0 595.27'),
+        `${cfg.name}: PDF MediaBox is not ISO A4`
+      );
+    }
+  });
+
+  test('Extended js-aruco2 check: 10 consecutive boards (40 IDs) across 4 rotations, multi-scale, and simulated camera downscale/contrast', () => {
+    const mipDetector = new AR.Detector({ dictionaryName: 'ARUCO_MIP_36h12', maxHammingDistance: 5 });
+    const d4Detector = new AR.Detector({ dictionaryName: 'ARUCO_4X4_1000' });
+
+    const checks: Array<{
+      dict: 'ARUCO_MIP_36h12' | 'ARUCO_4X4_250';
+      detector: any;
+    }> = [
+      { dict: 'ARUCO_MIP_36h12', detector: mipDetector },
+      { dict: 'ARUCO_4X4_250', detector: d4Detector },
+    ];
+
+    for (const { dict, detector } of checks) {
+      const library: ArRegistrationBoard[] = [];
+      for (let i = 0; i < 10; i++) {
+        const b = createRegistrationBoard(
+          { name: `${dict} #${i + 1}`, dictionary: dict, paperPresetId: 'A4' },
+          library
+        );
+        library.push(b);
+      }
+
+      const allocatedIds = library.flatMap((b) => b.markers.map((m) => m.id));
+      assert.equal(new Set(allocatedIds).size, 40);
+
+      for (const id of allocatedIds) {
+        const m = generateMarkerMatrix(dict, id);
+        for (let rot = 0; rot < 4; rot++) {
+          const img = renderMatrixToRgba(m.matrix, 20, 2, rot);
+          const detected = detector.detect(img);
+          assert.equal(detected.length, 1, `${dict} ID=${id} rot=${rot}`);
+          assert.equal(detected[0].id, id);
+          assert.equal(detected[0].hammingDistance, 0);
+        }
+      }
+
+      // Multi-scale check on representative board IDs
+      const sampleIds = library[0].markers.map((m) => m.id);
+      for (const cellPx of [10, 16, 24, 32]) {
+        for (const id of sampleIds) {
+          const m = generateMarkerMatrix(dict, id);
+          const img = renderMatrixToRgba(m.matrix, cellPx, 2, 0);
+          const detected = detector.detect(img);
+          assert.equal(detected.length, 1, `${dict} scale cellPx=${cellPx} ID=${id}`);
+          assert.equal(detected[0].id, id);
+          assert.equal(detected[0].hammingDistance, 0);
+
+          // Realistic overhead camera downscale + lower contrast
+          const degraded = downscaleAndLowerContrast(img, Math.max(72, Math.round(img.width * 0.65)));
+          const degDetected = detector.detect(degraded);
+          assert.equal(degDetected.length, 1, `${dict} degraded cellPx=${cellPx} ID=${id}`);
+          assert.equal(degDetected[0].id, id);
+        }
+      }
+    }
+  });
+
+  console.log(`\nTotal passed: ${passed + asyncPassed} (${passed} sync, ${asyncPassed} async)`);
+}
+
+runStage12Tests();
+

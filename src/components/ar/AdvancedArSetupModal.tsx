@@ -16,8 +16,10 @@ import {
   FolderPlus,
   ArrowRightLeft,
   Archive,
+  Trash2,
 } from 'lucide-react';
 import {
+  AtomicBoardRequest,
   PAPER_SIZE_PRESETS,
   canFitIntegratedOnA4,
   computeBoardBounds,
@@ -26,9 +28,9 @@ import {
   computeBoardQuietZoneMm,
   computeSurfacePlacementOnBoard,
   createProjectCalibration,
-  createRegistrationBoard,
   downloadBoardPdf,
   downloadRegistrationPdf,
+  findProjectsReferencingBoard,
   listSupportedDictionaries,
   migrateLegacyRegistrationToBoardAndCalibration,
   resolvePaperDimensions,
@@ -66,6 +68,8 @@ interface AdvancedArSetupModalProps {
     selectedPaletteId: string;
   };
   isCloudSynced: boolean;
+  onCreateBoard: (request: AtomicBoardRequest) => Promise<ArRegistrationBoard>;
+  onImportLegacyBoard: (board: ArRegistrationBoard) => Promise<ArRegistrationBoard>;
   onSaveBoard: (board: ArRegistrationBoard) => Promise<void>;
   onDeleteBoard: (boardId: string) => Promise<void>;
   onSaveProject: (project: BreakdownProject) => Promise<void>;
@@ -78,7 +82,9 @@ export default function AdvancedArSetupModal({
   boards,
   currentStudioState,
   isCloudSynced,
-  onSaveBoard,
+  onCreateBoard,
+  onImportLegacyBoard,
+  onDeleteBoard,
   onSaveProject,
   onClose,
 }: AdvancedArSetupModalProps) {
@@ -102,6 +108,8 @@ export default function AdvancedArSetupModal({
 
   // Explicit guard when switching a project that already references a different board
   const [pendingSwitchBoardId, setPendingSwitchBoardId] = useState<string | null>(null);
+  // Board deletion confirmation state
+  const [confirmDeleteBoardId, setConfirmDeleteBoardId] = useState<string | null>(null);
 
   // Board Library: Create New Board form toggle & fields
   const [showCreateBoard, setShowCreateBoard] = useState<boolean>(false);
@@ -318,7 +326,23 @@ export default function AdvancedArSetupModal({
     });
   };
 
-  // Create a new reusable physical board (independent of any project ID)
+  // Detect if the project's saved calibration points to a missing/deleted board
+  const missingSavedBoardId = useMemo(() => {
+    if (!savedCalibration?.boardId) return null;
+    const exists = boards.some((b) => b.boardId === savedCalibration.boardId);
+    return exists ? null : savedCalibration.boardId;
+  }, [savedCalibration, boards]);
+
+  // Projects referencing the board currently targeted for deletion
+  const selectedBoardReferences = useMemo(
+    () =>
+      selectedBoard
+        ? findProjectsReferencingBoard(selectedBoard.boardId, allProjects)
+        : [],
+    [selectedBoard, allProjects]
+  );
+
+  // Create a new reusable physical board via atomic marker ID allocation
   const handleCreateBoard = async () => {
     setStatusMessage(null);
     setIsSaving(true);
@@ -337,22 +361,18 @@ export default function AdvancedArSetupModal({
         customSizeMm = { widthMm: w, heightMm: h };
       }
 
-      const board = createRegistrationBoard(
-        {
-          name: trimmedName,
-          dictionary: newBoardDictionary,
-          paperPresetId: newBoardPaperPreset,
-          orientation: newBoardOrientation,
-          customSizeMm,
-          markerOuterSizeMm: newBoardMarkerSize,
-          requestedLayoutMode: newBoardLayoutMode,
-        },
-        boards,
-        legacyRegistrations
-      );
+      const board = await onCreateBoard({
+        name: trimmedName,
+        dictionary: newBoardDictionary,
+        paperPresetId: newBoardPaperPreset,
+        orientation: newBoardOrientation,
+        customSizeMm,
+        markerOuterSizeMm: newBoardMarkerSize,
+        requestedLayoutMode: newBoardLayoutMode,
+      });
 
-      await onSaveBoard(board);
       setSelectedBoardId(board.boardId);
+      setConfirmDeleteBoardId(null);
       setShowCreateBoard(false);
       setNewBoardName(`Studio Board #${boards.length + 2}`);
 
@@ -366,7 +386,7 @@ export default function AdvancedArSetupModal({
 
       setStatusMessage({
         type: 'success',
-        text: `Created reusable board "${board.name}" (${board.boardId}) with unique marker IDs [${board.markers
+        text: `Created reusable board "${board.name}" (${board.boardId}) with unique reserved marker IDs [${board.markers
           .map((m) => m.id)
           .join(', ')}].`,
       });
@@ -374,6 +394,32 @@ export default function AdvancedArSetupModal({
       setStatusMessage({
         type: 'error',
         text: err?.message || 'Failed to create registration board.',
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // Delete an unreferenced reusable board after explicit confirmation
+  const handleConfirmDeleteBoard = async () => {
+    if (!selectedBoard) return;
+    setStatusMessage(null);
+    setIsSaving(true);
+    const targetId = selectedBoard.boardId;
+    const targetName = selectedBoard.name;
+    try {
+      await onDeleteBoard(targetId);
+      const nextBoard = boards.find((b) => b.boardId !== targetId) ?? null;
+      setSelectedBoardId(nextBoard?.boardId ?? null);
+      setConfirmDeleteBoardId(null);
+      setStatusMessage({
+        type: 'success',
+        text: `Deleted board "${targetName}" (${targetId}). Its marker IDs stay reserved so future boards will not accidentally reuse an old printed sheet.`,
+      });
+    } catch (err: any) {
+      setStatusMessage({
+        type: 'error',
+        text: err?.message || `Could not delete board ${targetId}.`,
       });
     } finally {
       setIsSaving(false);
@@ -391,9 +437,9 @@ export default function AdvancedArSetupModal({
         `${workingProject.name} (Legacy Board)`
       );
 
-      if (!legacyBoardAlreadyImported) {
-        await onSaveBoard(board);
-      }
+      const importedBoard = legacyBoardAlreadyImported
+        ? boards.find((b) => b.boardId === board.boardId) ?? board
+        : await onImportLegacyBoard(board);
 
       const updatedProject: BreakdownProject = {
         ...workingProject,
@@ -404,10 +450,10 @@ export default function AdvancedArSetupModal({
       };
       await onSaveProject(updatedProject);
       setWorkingProject(updatedProject);
-      setSelectedBoardId(board.boardId);
+      setSelectedBoardId(importedBoard.boardId);
       setStatusMessage({
         type: 'success',
-        text: `Imported legacy board ${board.boardId} into your reusable board library with identical marker IDs [${board.markers
+        text: `Imported legacy board ${importedBoard.boardId} into your reusable board library with identical marker IDs [${importedBoard.markers
           .map((m) => m.id)
           .join(', ')}]. Your already-printed sheet remains valid.`,
       });
@@ -588,6 +634,22 @@ export default function AdvancedArSetupModal({
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               )}
               <span>{statusMessage.text}</span>
+            </div>
+          )}
+
+          {/* Missing Referenced Board Warning (non-crashing resilience) */}
+          {missingSavedBoardId && (
+            <div className="mb-5 bg-amber-950/30 border border-amber-800/60 rounded-xl p-4 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <h3 className="text-xs font-bold text-amber-200">
+                  Referenced Board Not Found ({missingSavedBoardId})
+                </h3>
+                <p className="text-[11px] text-amber-200/80 mt-0.5 leading-relaxed">
+                  This project&apos;s saved calibration references board{' '}
+                  <span className="font-mono">{missingSavedBoardId}</span>, which is not currently in your board library. Your project artwork and paper size are safe — select an existing board or create a new one below, then save calibration.
+                </p>
+              </div>
             </div>
           )}
 
@@ -992,14 +1054,92 @@ export default function AdvancedArSetupModal({
                       </div>
                     </dl>
 
-                    <button
-                      type="button"
-                      onClick={handleDownloadSelectedBoardPdf}
-                      className="w-full flex items-center justify-center gap-2 py-2 px-4 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-100 font-semibold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      <Download className="w-3.5 h-3.5 text-amber-500" />
-                      <span>Download / Reprint Board PDF</span>
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleDownloadSelectedBoardPdf}
+                        className="flex-1 flex items-center justify-center gap-2 py-2 px-3 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-100 font-semibold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5 text-amber-500" />
+                        <span>Download / Reprint PDF</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeleteBoardId(selectedBoard.boardId);
+                          setStatusMessage(null);
+                        }}
+                        disabled={isSaving}
+                        className="flex items-center justify-center gap-1.5 py-2 px-3 bg-slate-950 hover:bg-red-950/40 border border-slate-700 hover:border-red-800/70 text-slate-300 hover:text-red-300 font-semibold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                        title="Delete board from library"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    </div>
+
+                    {/* Inline Delete Confirmation / Dependency Block */}
+                    {confirmDeleteBoardId === selectedBoard.boardId && (
+                      selectedBoardReferences.length > 0 ? (
+                        <div className="bg-amber-950/30 border border-amber-800/60 rounded-lg p-3 space-y-2 text-[11px]">
+                          <div className="flex items-start gap-2 text-amber-200 font-semibold">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
+                            <span>
+                              Cannot delete {selectedBoard.boardId} — still referenced by{' '}
+                              {selectedBoardReferences.length} project
+                              {selectedBoardReferences.length === 1 ? '' : 's'}:
+                            </span>
+                          </div>
+                          <ul className="list-disc list-inside text-amber-100/85 space-y-0.5 pl-1">
+                            {selectedBoardReferences.map((ref) => (
+                              <li key={`${ref.projectId}-${ref.source}`}>
+                                {ref.projectName}
+                                {ref.source === 'legacy' ? ' (legacy registration)' : ''}
+                              </li>
+                            ))}
+                          </ul>
+                          <p className="text-slate-300 leading-snug">
+                            Reassign these projects to a different board before deleting. Project artwork and calibration data will not be removed.
+                          </p>
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteBoardId(null)}
+                              className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold rounded-md cursor-pointer"
+                            >
+                              Close
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="bg-red-950/30 border border-red-900/60 rounded-lg p-3 space-y-2 text-[11px]">
+                          <p className="text-red-200 font-semibold leading-snug">
+                            Delete &ldquo;{selectedBoard.name}&rdquo; ({selectedBoard.boardId})?
+                          </p>
+                          <p className="text-red-200/80 leading-snug">
+                            Its four marker IDs stay permanently reserved so future boards will not accidentally reuse an already-printed sheet.
+                          </p>
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteBoardId(null)}
+                              disabled={isSaving}
+                              className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold rounded-md cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleConfirmDeleteBoard}
+                              disabled={isSaving}
+                              className="px-3 py-1 bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white font-bold rounded-md cursor-pointer"
+                            >
+                              {isSaving ? 'Deleting...' : 'Confirm Delete'}
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    )}
                   </div>
                 )}
 
