@@ -18,3 +18,5 @@ export * from './diagnosticsTypes';
 export * from './diagnosticsService';
 export * from './homographyTypes';
 export * from './homographyService';
+export * from './alignmentValidationTypes';
+export * from './alignmentValidationService';

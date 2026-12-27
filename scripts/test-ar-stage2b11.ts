@@ -1,0 +1,742 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Automated tests for Stage 2B.1.1 — Physical Alignment Accuracy Validation.
+ *
+ * Covers all 14 required verification scenarios plus calibration sheet PDF
+ * sizing and printer-limitation reporting:
+ *   1. Nine target positions on different paper dimensions (A6, A5, A4, Letter, A3, Custom)
+ *   2. Correct target coordinate calculation (paper mm and board mm offset)
+ *   3. Forward transformation of known targets into native camera pixels
+ *   4. Inverse transformation of observed taps back into physical mm
+ *   5. Pixel-to-display and display-to-pixel conversion (including DPR backing space)
+ *   6. Letterboxed / pillarboxed object-contain video coordinate mapping & rejection of bars
+ *   7. Perspective-dependent millimetre error calculation (proves NO constant px/mm ratio)
+ *   8. Invalid homography handling
+ *   9. Non-finite taps (NaN, Infinity, -Infinity)
+ *  10. Missing / partial target measurements (zero and partial stats without NaN)
+ *  11. Individual target retakes (rejects accidental overwrite, increments retakeCount)
+ *  12. Tracking loss pause and board-movement invalidation during an active test
+ *  13. Board rotation (0°, 90°, 180°, 270°) and mirroring
+ *  14. Exported JSON measurement consistency (separated metrics, no camera images)
+ *  15. Calibration sheet PDF exact physical dimensions (A6, A4, A3 landscape, Custom)
+ *
+ * NOTE: Automated tests use synthetic geometry with known exact ground truth.
+ * They do NOT substitute for physical printed-sheet overhead camera testing.
+ */
+
+import assert from 'node:assert/strict';
+import {
+  AlignmentValidationSession,
+  BoardAlignmentDiagnostics,
+  BoardDetectionResult,
+  DrawingSurfaceGeometry,
+  MarkerCornerId,
+  Matrix3x3,
+  Point2DPx,
+  buildAlignmentValidationReport,
+  computeBoardAlignment,
+  computeHomography,
+  computeValidationStats,
+  computeVideoDisplayRect,
+  createAlignmentValidationSession,
+  createRegistrationBoard,
+  evaluateValidationTarget,
+  generateCalibrationSheetPdfDocument,
+  generateValidationTargets,
+  mapBackingCanvasPointToImagePx,
+  mapClientPointToImagePx,
+  mapImagePointToDisplay,
+  recordValidationTap,
+  selectValidationTarget,
+  syncValidationSessionWithTracking,
+  transformPoint,
+} from '../src/ar';
+
+let passed = 0;
+
+function test(name: string, fn: () => void): void {
+  fn();
+  passed += 1;
+  console.log(`PASS  ${name}`);
+}
+
+function assertClose(actual: number, expected: number, tol: number, label: string): void {
+  const diff = Math.abs(actual - expected);
+  assert.ok(
+    diff <= tol,
+    `${label}: expected ${expected}, got ${actual} (diff ${diff} > ${tol})`
+  );
+}
+
+function makeBoard(
+  presetId: 'A6' | 'A5' | 'A4' | 'LETTER' | 'A3' = 'A4',
+  orientation: 'portrait' | 'landscape' = 'portrait'
+) {
+  return createRegistrationBoard(
+    {
+      boardId: `BRD-VAL-${presetId}`,
+      name: `Validation ${presetId}`,
+      dictionary: 'ARUCO_4X4_250',
+      paperPresetId: presetId,
+      orientation,
+      markerOuterSizeMm: presetId === 'A6' ? 28 : 32,
+      layoutMode: presetId === 'A6' && orientation === 'portrait' ? 'integrated-frame' : 'detachable-tabs',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+    []
+  );
+}
+
+function makeDetectionFromHomography(
+  board: ReturnType<typeof makeBoard>,
+  boardToImage: Matrix3x3,
+  frameWidth: number,
+  frameHeight: number,
+  opts?: { mirrored?: boolean; isStable?: boolean; frameStatus?: BoardDetectionResult['frameStatus'] }
+): { detection: BoardDetectionResult; markerCentersPx: Record<MarkerCornerId, Point2DPx> } {
+  const mirrored = opts?.mirrored ?? false;
+  const mirrorMap = [1, 0, 3, 2] as const;
+
+  const detectedMarkers = board.markers.map((m) => {
+    const rawCorners = m.cornersMm.map((c) => {
+      const p = transformPoint(boardToImage, { x: c.xMm, y: c.yMm });
+      assert.ok(p, 'marker corner must project validly');
+      return p;
+    });
+    const imageCorners = mirrored
+      ? [
+          rawCorners[mirrorMap[0]],
+          rawCorners[mirrorMap[1]],
+          rawCorners[mirrorMap[2]],
+          rawCorners[mirrorMap[3]],
+        ]
+      : rawCorners;
+    const center = transformPoint(boardToImage, { x: m.centerMm.xMm, y: m.centerMm.yMm })!;
+    const topEdge = {
+      x: imageCorners[1].x - imageCorners[0].x,
+      y: imageCorners[1].y - imageCorners[0].y,
+    };
+    const rotationDeg = ((Math.atan2(topEdge.y, topEdge.x) * 180) / Math.PI + 360) % 360;
+    return {
+      corner: m.corner,
+      label: m.label,
+      id: m.id,
+      expectedId: m.id,
+      corners: imageCorners as [Point2DPx, Point2DPx, Point2DPx, Point2DPx],
+      center,
+      rotationDeg,
+      rotationQuarterTurns: Math.round(rotationDeg / 90) % 4 as 0 | 1 | 2 | 3,
+      mirrored,
+      hammingDistance: 0,
+    };
+  });
+
+  const tlC = detectedMarkers[0].center;
+  const trC = detectedMarkers[1].center;
+  const boardAngle = ((Math.atan2(trC.y - tlC.y, trC.x - tlC.x) * 180) / Math.PI + 360) % 360;
+
+  const markerCentersPx = {
+    TL: detectedMarkers[0].center,
+    TR: detectedMarkers[1].center,
+    BR: detectedMarkers[2].center,
+    BL: detectedMarkers[3].center,
+  };
+
+  const isStable = opts?.isStable ?? true;
+  const frameStatus = opts?.frameStatus ?? 'four-detected';
+
+  const detection: BoardDetectionResult = {
+    boardId: board.boardId,
+    dictionary: board.dictionary,
+    frameStatus,
+    detectionStatus:
+      frameStatus === 'four-detected'
+        ? isStable
+          ? 'board-recognised'
+          : 'four-detected'
+        : 'three-of-four',
+    detectedMarkers: frameStatus === 'four-detected' ? detectedMarkers : detectedMarkers.slice(0, 3),
+    missingMarkers: frameStatus === 'four-detected' ? [] : [board.markers[3]],
+    unknownMarkers: [],
+    orientation: {
+      orientationStatus: mirrored ? 'mirrored' : 'normal',
+      boardRotationDeg: boardAngle,
+      isMirrored: mirrored,
+      ambiguityReason: null,
+    },
+    stability: {
+      stabilityState: isStable
+        ? frameStatus === 'four-detected'
+          ? 'stable'
+          : 'holding'
+        : 'acquiring',
+      isStable,
+      consecutiveValidFrames: isStable ? 5 : 2,
+      consecutiveInvalidFrames: frameStatus === 'four-detected' ? 0 : 1,
+      requiredConsecutiveFrames: 5,
+      lockProgress: isStable ? 1 : 0.4,
+      stabilityRatio: 1,
+    },
+    frameWidth,
+    frameHeight,
+    processingFrameWidth: frameWidth,
+    processingFrameHeight: frameHeight,
+    processingMs: 12,
+    timestamp: Date.now(),
+    lastDetectedAt: new Date().toISOString(),
+    error: null,
+    selectedPass: mirrored ? 'mirrored' : 'normal',
+    passConflict: false,
+  };
+
+  return { detection, markerCentersPx };
+}
+
+function buildPerspectiveHomography(
+  board: ReturnType<typeof makeBoard>,
+  dstQuad: [Point2DPx, Point2DPx, Point2DPx, Point2DPx]
+): Matrix3x3 {
+  const bw = board.boardBoundsMm.widthMm;
+  const bh = board.boardBoundsMm.heightMm;
+  const srcQuad = [
+    { x: 0, y: 0 },
+    { x: bw, y: 0 },
+    { x: bw, y: bh },
+    { x: 0, y: bh },
+  ];
+  const res = computeHomography(srcQuad, dstQuad);
+  assert.equal(res.ok, true, 'synthetic perspective homography must succeed');
+  if (!res.ok) throw new Error(res.message);
+  return res.matrix;
+}
+
+function getAlignment(
+  board: ReturnType<typeof makeBoard>,
+  drawingSurface: DrawingSurfaceGeometry,
+  H: Matrix3x3,
+  opts?: { frameW?: number; frameH?: number; mirrored?: boolean; isStable?: boolean; frameStatus?: BoardDetectionResult['frameStatus'] }
+) {
+  const frameW = opts?.frameW ?? 1920;
+  const frameH = opts?.frameH ?? 1080;
+  const { detection, markerCentersPx } = makeDetectionFromHomography(board, H, frameW, frameH, {
+    mirrored: opts?.mirrored,
+    isStable: opts?.isStable,
+    frameStatus: opts?.frameStatus,
+  });
+  const alignment = computeBoardAlignment({
+    board,
+    drawingSurface,
+    paperSurfaceSource: 'project-calibration',
+    detection,
+    requireLiveFourMarkers: true,
+  });
+  return { alignment, detection, markerCentersPx };
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test('1 & 2. Generates exact 9 target positions across A6, A5, A4, Letter, A3, and Custom surfaces', () => {
+  const surfaces: DrawingSurfaceGeometry[] = [
+    { name: 'A6', presetId: 'A6', widthMm: 105, heightMm: 148, positionMm: { xMm: 42, yMm: 42 } },
+    { name: 'A5', presetId: 'A5', widthMm: 148, heightMm: 210, positionMm: { xMm: 46, yMm: 46 } },
+    { name: 'A4', presetId: 'A4', widthMm: 210, heightMm: 297, positionMm: { xMm: 50, yMm: 48 } },
+    { name: 'Letter', presetId: 'LETTER', widthMm: 215.9, heightMm: 279.4, positionMm: { xMm: 40, yMm: 40 } },
+    { name: 'A3', presetId: 'A3', widthMm: 420, heightMm: 297, positionMm: { xMm: 66, yMm: 66 } },
+    { name: 'Custom', presetId: 'CUSTOM', widthMm: 300, heightMm: 200, positionMm: { xMm: 55, yMm: 35 } },
+  ];
+
+  for (const s of surfaces) {
+    const targets = generateValidationTargets(s);
+    assert.equal(targets.length, 9);
+    assert.deepEqual(
+      targets.map((t) => t.id),
+      ['TL', 'TC', 'TR', 'ML', 'C', 'MR', 'BL', 'BC', 'BR']
+    );
+    // Top-left (10%, 10%)
+    assertClose(targets[0].paperMm.xMm, s.widthMm * 0.1, 0.02, `${s.name} TL paper X`);
+    assertClose(targets[0].paperMm.yMm, s.heightMm * 0.1, 0.02, `${s.name} TL paper Y`);
+    assertClose(targets[0].boardMm.xMm, s.positionMm.xMm + s.widthMm * 0.1, 0.02, `${s.name} TL board X`);
+    assertClose(targets[0].boardMm.yMm, s.positionMm.yMm + s.heightMm * 0.1, 0.02, `${s.name} TL board Y`);
+    // Centre (50%, 50%)
+    assertClose(targets[4].paperMm.xMm, s.widthMm * 0.5, 0.02, `${s.name} C paper X`);
+    assertClose(targets[4].paperMm.yMm, s.heightMm * 0.5, 0.02, `${s.name} C paper Y`);
+    // Bottom-right (90%, 90%)
+    assertClose(targets[8].paperMm.xMm, s.widthMm * 0.9, 0.02, `${s.name} BR paper X`);
+    assertClose(targets[8].paperMm.yMm, s.heightMm * 0.9, 0.02, `${s.name} BR paper Y`);
+  }
+
+  // Invalid surface rejected
+  assert.throws(() =>
+    generateValidationTargets({
+      name: 'Bad',
+      presetId: 'CUSTOM',
+      widthMm: 0,
+      heightMm: 200,
+      positionMm: { xMm: 10, yMm: 10 },
+    })
+  );
+});
+
+test('3 & 4. Forward target prediction and inverse recovery give exact zero and exact known mm errors', () => {
+  const board = makeBoard('A4', 'portrait');
+  const surface = board.referenceSurfaceMm;
+  const H = buildPerspectiveHomography(board, [
+    { x: 460, y: 120 },
+    { x: 1460, y: 160 },
+    { x: 1620, y: 980 },
+    { x: 300, y: 940 },
+  ]);
+  const { alignment } = getAlignment(board, surface, H);
+  assert.equal(alignment.valid, true);
+
+  const targets = generateValidationTargets(surface);
+  const centerTarget = targets.find((t) => t.id === 'C')!;
+
+  // Case A: Exact predicted tap -> 0 mm and 0 px error
+  const predictedPx = transformPoint(H, {
+    x: centerTarget.boardMm.xMm,
+    y: centerTarget.boardMm.yMm,
+  })!;
+  const exactRes = evaluateValidationTarget(centerTarget, surface, predictedPx, alignment);
+  assert.equal(exactRes.ok, true);
+  if (exactRes.ok) {
+    assertClose(exactRes.measurement.errorMm, 0, 1e-4, 'exact errorMm');
+    assertClose(exactRes.measurement.errorPx, 0, 1e-4, 'exact errorPx');
+  }
+
+  // Case B: Physical offset (+3.0 mm X, -4.0 mm Y) -> exact 5.0 mm Euclidean error
+  const shiftedBoardPt = {
+    x: centerTarget.boardMm.xMm + 3.0,
+    y: centerTarget.boardMm.yMm - 4.0,
+  };
+  const shiftedTapPx = transformPoint(H, shiftedBoardPt)!;
+  const offsetRes = evaluateValidationTarget(centerTarget, surface, shiftedTapPx, alignment);
+  assert.equal(offsetRes.ok, true);
+  if (offsetRes.ok) {
+    assertClose(offsetRes.measurement.dxMm, 3.0, 1e-3, 'dxMm');
+    assertClose(offsetRes.measurement.dyMm, -4.0, 1e-3, 'dyMm');
+    assertClose(offsetRes.measurement.errorMm, 5.0, 1e-3, 'errorMm');
+    assert.ok(offsetRes.measurement.errorPx > 0);
+  }
+});
+
+test('5 & 6. Maps CSS/client and DPR-scaled coordinates through letterboxed/pillarboxed object-contain video', () => {
+  // Wide 1920×1080 video inside square 600×600 container => letterbox bars top & bottom
+  const containerRect = { left: 100, top: 50, width: 600, height: 600 };
+  const displayRect = computeVideoDisplayRect(600, 600, 1920, 1080, 'contain');
+  const targetImagePx = { x: 1440, y: 270 };
+  const displayPt = mapImagePointToDisplay(targetImagePx, displayRect);
+
+  const mapped = mapClientPointToImagePx(
+    containerRect.left + displayPt.x,
+    containerRect.top + displayPt.y,
+    containerRect,
+    1920,
+    1080,
+    'contain'
+  );
+  assert.equal(mapped.ok, true);
+  if (mapped.ok) {
+    assertClose(mapped.imagePx.x, targetImagePx.x, 1e-4, 'letterbox roundtrip X');
+    assertClose(mapped.imagePx.y, targetImagePx.y, 1e-4, 'letterbox roundtrip Y');
+  }
+
+  // Tap in top black letterbox bar must be rejected
+  const topBarTap = mapClientPointToImagePx(
+    containerRect.left + 300,
+    containerRect.top + 10,
+    containerRect,
+    1920,
+    1080,
+    'contain'
+  );
+  assert.equal(topBarTap.ok, false);
+  if (!topBarTap.ok) {
+    assert.equal(topBarTap.errorCode, 'OUTSIDE_VIDEO_FRAME');
+  }
+
+  // DPR=2 backing canvas coordinate roundtrip
+  const dprMapped = mapBackingCanvasPointToImagePx(
+    displayPt.x * 2,
+    displayPt.y * 2,
+    2,
+    600,
+    600,
+    1920,
+    1080,
+    'contain'
+  );
+  assert.equal(dprMapped.ok, true);
+  if (dprMapped.ok) {
+    assertClose(dprMapped.imagePx.x, targetImagePx.x, 1e-4, 'DPR=2 X');
+    assertClose(dprMapped.imagePx.y, targetImagePx.y, 1e-4, 'DPR=2 Y');
+  }
+});
+
+test('7. Perspective-dependent mm error differs from constant px/mm ratio under strong tilt', () => {
+  const board = makeBoard('A4', 'portrait');
+  const surface = board.referenceSurfaceMm;
+  // Strong tilt: top edge much shorter (farther from camera) than bottom edge (closer)
+  const H = buildPerspectiveHomography(board, [
+    { x: 700, y: 120 },
+    { x: 1220, y: 120 },
+    { x: 1680, y: 980 },
+    { x: 240, y: 980 },
+  ]);
+  const { alignment } = getAlignment(board, surface, H);
+  assert.equal(alignment.valid, true);
+
+  const targets = generateValidationTargets(surface);
+  const topCenter = targets.find((t) => t.id === 'TC')!;
+  const bottomCenter = targets.find((t) => t.id === 'BC')!;
+
+  // Apply the SAME 10-pixel horizontal tap error at the far top edge vs near bottom edge
+  const tcPred = transformPoint(H, { x: topCenter.boardMm.xMm, y: topCenter.boardMm.yMm })!;
+  const bcPred = transformPoint(H, { x: bottomCenter.boardMm.xMm, y: bottomCenter.boardMm.yMm })!;
+
+  const tcErr = evaluateValidationTarget(topCenter, surface, { x: tcPred.x + 10, y: tcPred.y }, alignment);
+  const bcErr = evaluateValidationTarget(bottomCenter, surface, { x: bcPred.x + 10, y: bcPred.y }, alignment);
+
+  assert.equal(tcErr.ok, true);
+  assert.equal(bcErr.ok, true);
+  if (tcErr.ok && bcErr.ok) {
+    assertClose(tcErr.measurement.errorPx, 10, 1e-4, 'TC 10px');
+    assertClose(bcErr.measurement.errorPx, 10, 1e-4, 'BC 10px');
+    // Same 10 px represents MUCH larger physical mm error at the distant top edge than the close bottom edge!
+    assert.ok(
+      tcErr.measurement.errorMm > bcErr.measurement.errorMm * 1.5,
+      `Expected perspective scaling: TC ${tcErr.measurement.errorMm.toFixed(2)} mm > 1.5x BC ${bcErr.measurement.errorMm.toFixed(2)} mm`
+    );
+  }
+});
+
+test('8 & 9. Rejects invalid homographies and non-finite tap coordinates safely', () => {
+  const board = makeBoard('A4', 'portrait');
+  const surface = board.referenceSurfaceMm;
+  const targets = generateValidationTargets(surface);
+  const H = buildPerspectiveHomography(board, [
+    { x: 400, y: 120 },
+    { x: 1400, y: 120 },
+    { x: 1450, y: 950 },
+    { x: 350, y: 950 },
+  ]);
+  const { alignment, markerCentersPx } = getAlignment(board, surface, H);
+
+  const invalidAlignment: BoardAlignmentDiagnostics = {
+    ...alignment,
+    valid: false,
+    isStableLock: false,
+    status: 'homography-invalid',
+    boardToImage: null,
+    imageToBoard: null,
+  };
+
+  const rInvalid = evaluateValidationTarget(targets[0], surface, { x: 500, y: 300 }, invalidAlignment);
+  assert.equal(rInvalid.ok, false);
+  if (!rInvalid.ok) assert.equal(rInvalid.errorCode, 'HOMOGRAPHY_INVALID');
+
+  for (const badPt of [
+    { x: NaN, y: 100 },
+    { x: 100, y: Infinity },
+    { x: -Infinity, y: 100 },
+  ]) {
+    const rBad = evaluateValidationTarget(targets[0], surface, badPt, alignment);
+    assert.equal(rBad.ok, false);
+    if (!rBad.ok) assert.equal(rBad.errorCode, 'NON_FINITE_TAP');
+  }
+
+  assert.equal(
+    mapClientPointToImagePx(NaN, 100, { left: 0, top: 0, width: 500, height: 500 }, 1920, 1080).ok,
+    false
+  );
+
+  // Recording with non-finite tap leaves session unmodified
+  const session = createAlignmentValidationSession(
+    { boardId: board.boardId, drawingSurface: surface, paperSurfaceSource: 'project-calibration' },
+    true
+  );
+  const tapBad = recordValidationTap(session, 'TL', { x: NaN, y: 200 }, alignment, {
+    markerCentersPx,
+  });
+  assert.equal(tapBad.ok, false);
+  assert.equal(Object.keys(tapBad.session.measurements).length, 0);
+});
+
+test('10 & 11. Handles missing/partial stats without NaN and enforces explicit individual retakes', () => {
+  const board = makeBoard('A4', 'portrait');
+  const surface = board.referenceSurfaceMm;
+  const H = buildPerspectiveHomography(board, [
+    { x: 400, y: 100 },
+    { x: 1400, y: 100 },
+    { x: 1400, y: 980 },
+    { x: 400, y: 980 },
+  ]);
+  const { alignment, markerCentersPx } = getAlignment(board, surface, H);
+
+  let session: AlignmentValidationSession = createAlignmentValidationSession(
+    { boardId: board.boardId, drawingSurface: surface, paperSurfaceSource: 'project-calibration' },
+    true
+  );
+
+  // Empty stats have null (never NaN)
+  const emptyStats = computeValidationStats(session.measurements);
+  assert.equal(emptyStats.completedCount, 0);
+  assert.equal(emptyStats.isComplete, false);
+  assert.equal(emptyStats.meanErrorMm, null);
+  assert.equal(emptyStats.rmsErrorMm, null);
+
+  // Record TL with 2mm error
+  const tl = session.targets[0];
+  const tlTap1 = transformPoint(H, { x: tl.boardMm.xMm + 2, y: tl.boardMm.yMm })!;
+  const res1 = recordValidationTap(session, 'TL', tlTap1, alignment, { markerCentersPx });
+  assert.equal(res1.ok, true);
+  session = res1.session;
+  assert.equal(session.activeTargetId, 'TC');
+
+  // Accidental duplicate tap without allowRetake must be rejected
+  const dupRes = recordValidationTap(session, 'TL', tlTap1, alignment, {
+    allowRetake: false,
+    markerCentersPx,
+  });
+  assert.equal(dupRes.ok, false);
+  if (!dupRes.ok) assert.equal(dupRes.errorCode, 'TARGET_ALREADY_RECORDED');
+
+  // Explicit retake replaces TL and increments retakeCount
+  session = selectValidationTarget(session, 'TL', false);
+  const tlTap2 = transformPoint(H, { x: tl.boardMm.xMm + 0.5, y: tl.boardMm.yMm })!;
+  const retakeRes = recordValidationTap(session, 'TL', tlTap2, alignment, {
+    allowRetake: true,
+    markerCentersPx,
+  });
+  assert.equal(retakeRes.ok, true);
+  session = retakeRes.session;
+  assert.equal(session.measurements.TL?.retakeCount, 1);
+  assertClose(session.measurements.TL?.errorMm ?? -1, 0.5, 1e-3, 'retake errorMm');
+
+  // Partial stats
+  const partialStats = computeValidationStats(session.measurements);
+  assert.equal(partialStats.completedCount, 1);
+  assert.equal(partialStats.isComplete, false);
+  assertClose(partialStats.meanErrorMm ?? -1, 0.5, 1e-3, 'partial meanErrorMm');
+});
+
+test('12. Pauses cleanly on tracking loss and invalidates session if board moves', () => {
+  const board = makeBoard('A4', 'portrait');
+  const surface = board.referenceSurfaceMm;
+  const H = buildPerspectiveHomography(board, [
+    { x: 400, y: 120 },
+    { x: 1400, y: 120 },
+    { x: 1400, y: 960 },
+    { x: 400, y: 960 },
+  ]);
+  const stable = getAlignment(board, surface, H, { isStable: true, frameStatus: 'four-detected' });
+  const lost = getAlignment(board, surface, H, { isStable: false, frameStatus: 'three-of-four' });
+
+  let session = createAlignmentValidationSession(
+    { boardId: board.boardId, drawingSurface: surface, paperSurfaceSource: 'project-calibration' },
+    true
+  );
+  session = syncValidationSessionWithTracking(session, {
+    alignment: stable.alignment,
+    markerCentersPx: stable.markerCentersPx,
+  });
+  assert.equal(session.status, 'active');
+
+  // Record first target while locked
+  const tlTap = transformPoint(H, { x: session.targets[0].boardMm.xMm, y: session.targets[0].boardMm.yMm })!;
+  const r1 = recordValidationTap(session, 'TL', tlTap, stable.alignment, {
+    markerCentersPx: stable.markerCentersPx,
+  });
+  assert.equal(r1.ok, true);
+  session = r1.session;
+
+  // Tracking lost -> pauses and blocks taps
+  session = syncValidationSessionWithTracking(session, {
+    alignment: lost.alignment,
+    markerCentersPx: lost.markerCentersPx,
+  });
+  assert.equal(session.status, 'paused-tracking-lost');
+  const blockedTap = recordValidationTap(session, 'TC', tlTap, lost.alignment, {
+    markerCentersPx: lost.markerCentersPx,
+  });
+  assert.equal(blockedTap.ok, false);
+  if (!blockedTap.ok) assert.equal(blockedTap.errorCode, 'TRACKING_NOT_STABLE');
+
+  // Same pose returns -> resumes cleanly
+  session = syncValidationSessionWithTracking(session, {
+    alignment: stable.alignment,
+    markerCentersPx: stable.markerCentersPx,
+  });
+  assert.equal(session.status, 'active');
+
+  // Board shifts by 25 px -> invalidates session immediately
+  const shiftedH = buildPerspectiveHomography(board, [
+    { x: 425, y: 120 },
+    { x: 1425, y: 120 },
+    { x: 1425, y: 960 },
+    { x: 425, y: 960 },
+  ]);
+  const shifted = getAlignment(board, surface, shiftedH, { isStable: true, frameStatus: 'four-detected' });
+  session = syncValidationSessionWithTracking(session, {
+    alignment: shifted.alignment,
+    markerCentersPx: shifted.markerCentersPx,
+  });
+  assert.equal(session.status, 'invalidated-board-moved');
+  const postInvalidTap = recordValidationTap(session, 'TC', tlTap, shifted.alignment, {
+    markerCentersPx: shifted.markerCentersPx,
+  });
+  assert.equal(postInvalidTap.ok, false);
+  if (!postInvalidTap.ok) assert.equal(postInvalidTap.errorCode, 'SESSION_INVALIDATED');
+});
+
+test('13. Works accurately under 0°, 90°, 180°, 270° board rotations and mirrored views', () => {
+  const board = makeBoard('A4', 'portrait');
+  const surface = board.referenceSurfaceMm;
+  const bw = board.boardBoundsMm.widthMm;
+  const bh = board.boardBoundsMm.heightMm;
+
+  for (const mirrored of [false, true]) {
+    for (const quarterTurns of [0, 1, 2, 3]) {
+      const rad = (quarterTurns * Math.PI) / 2;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const s = 1.8;
+      const cx = bw / 2;
+      const cy = bh / 2;
+      const cornersMm = [
+        { x: 0, y: 0 },
+        { x: bw, y: 0 },
+        { x: bw, y: bh },
+        { x: 0, y: bh },
+      ];
+      const dstQuad = cornersMm.map((p) => {
+        const dx = p.x - cx;
+        const dy = p.y - cy;
+        const rx = dx * cos - dy * sin;
+        const ry = dx * sin + dy * cos;
+        return {
+          x: 960 + (mirrored ? -rx : rx) * s,
+          y: 540 + ry * s,
+        };
+      }) as [Point2DPx, Point2DPx, Point2DPx, Point2DPx];
+
+      const H = buildPerspectiveHomography(board, dstQuad);
+      const { alignment } = getAlignment(board, surface, H, { mirrored });
+      assert.equal(alignment.valid, true, `rot=${quarterTurns * 90}° mirrored=${mirrored}`);
+      assert.equal(alignment.mirrored, mirrored);
+
+      const center = generateValidationTargets(surface).find((t) => t.id === 'C')!;
+      const tapPx = transformPoint(H, {
+        x: center.boardMm.xMm + 1.5,
+        y: center.boardMm.yMm - 2.0,
+      })!;
+      const evalRes = evaluateValidationTarget(center, surface, tapPx, alignment);
+      assert.equal(evalRes.ok, true);
+      if (evalRes.ok) {
+        assertClose(evalRes.measurement.dxMm, 1.5, 1e-2, `rot=${quarterTurns * 90}° mir=${mirrored} dx`);
+        assertClose(evalRes.measurement.dyMm, -2.0, 1e-2, `rot=${quarterTurns * 90}° mir=${mirrored} dy`);
+        assertClose(evalRes.measurement.errorMm, 2.5, 1e-2, `rot=${quarterTurns * 90}° mir=${mirrored} err`);
+      }
+    }
+  }
+});
+
+test('14. Completed 9-target JSON export matches measured errors, separates fit/LOMO, and includes no images', () => {
+  const board = makeBoard('A4', 'portrait');
+  const surface = board.referenceSurfaceMm;
+  const H = buildPerspectiveHomography(board, [
+    { x: 480, y: 120 },
+    { x: 1440, y: 140 },
+    { x: 1580, y: 960 },
+    { x: 340, y: 940 },
+  ]);
+  const { alignment, markerCentersPx } = getAlignment(board, surface, H);
+
+  let session = createAlignmentValidationSession(
+    {
+      boardId: board.boardId,
+      projectId: 'proj-123',
+      calibrationId: 'cal-123',
+      drawingSurface: surface,
+      paperSurfaceSource: 'project-calibration',
+      cameraResolution: { width: 1920, height: 1080 },
+      devicePixelRatio: 2,
+    },
+    true
+  );
+
+  // Known synthetic errors in mm: 0, 1, 2, ..., 8
+  session.targets.forEach((t, idx) => {
+    const tapPx = transformPoint(H, {
+      x: t.boardMm.xMm + idx,
+      y: t.boardMm.yMm,
+    })!;
+    const r = recordValidationTap(session, t.id, tapPx, alignment, { markerCentersPx });
+    assert.equal(r.ok, true);
+    session = r.session;
+  });
+
+  assert.equal(session.status, 'complete');
+  const report = buildAlignmentValidationReport(session, '2026-01-01T12:00:00.000Z');
+  assert.equal(report.boardId, board.boardId);
+  assert.equal(report.projectId, 'proj-123');
+  assert.equal(report.calibrationId, 'cal-123');
+  assert.equal(report.camera.imagesOrVideoRecorded, false);
+  assert.equal(report.measuredTargetAlignment.usesConstantPxPerMm, false);
+  assert.equal(report.measuredTargetAlignment.completedCount, 9);
+  assert.equal(report.measuredTargetAlignment.isComplete, true);
+  assertClose(report.measuredTargetAlignment.meanErrorMm ?? -1, 4.0, 1e-3, 'meanErrorMm');
+  assertClose(
+    report.measuredTargetAlignment.rmsErrorMm ?? -1,
+    Math.sqrt((0 + 1 + 4 + 9 + 16 + 25 + 36 + 49 + 64) / 9),
+    1e-3,
+    'rmsErrorMm'
+  );
+  assertClose(report.measuredTargetAlignment.minErrorMm ?? -1, 0, 1e-3, 'minErrorMm');
+  assertClose(report.measuredTargetAlignment.maxErrorMm ?? -1, 8, 1e-3, 'maxErrorMm');
+  assert.equal(report.measuredTargetAlignment.minErrorTargetId, 'TL');
+  assert.equal(report.measuredTargetAlignment.maxErrorTargetId, 'BR');
+  assert.equal(report.targets.length, 9);
+  assert.ok(report.targets.every((t) => t.measured));
+  assert.ok(report.homographyDiagnostics.fitError16Corners !== null);
+  assert.ok(report.homographyDiagnostics.leaveOneMarkerOutValidation !== null);
+
+  // Confirm JSON string contains no data:image blobs
+  const serialized = JSON.stringify(report);
+  assert.equal(serialized.includes('data:image'), false);
+});
+
+test('15. Calibration sheet PDF matches exact configured paper dimensions without hardcoding A4', () => {
+  const cases: DrawingSurfaceGeometry[] = [
+    { name: 'A6', presetId: 'A6', widthMm: 105, heightMm: 148, positionMm: { xMm: 42, yMm: 42 } },
+    { name: 'A4', presetId: 'A4', widthMm: 210, heightMm: 297, positionMm: { xMm: 48, yMm: 48 } },
+    { name: 'A3 Landscape', presetId: 'A3', widthMm: 420, heightMm: 297, positionMm: { xMm: 66, yMm: 66 } },
+    { name: 'Custom', presetId: 'CUSTOM', widthMm: 260, heightMm: 180, positionMm: { xMm: 45, yMm: 45 } },
+  ];
+
+  for (const s of cases) {
+    const pdf = generateCalibrationSheetPdfDocument(s, {
+      boardId: 'BRD-CAL-1',
+      projectName: 'Accuracy Check',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    assert.equal(pdf.pageCount, 1);
+    assert.equal(pdf.targetCount, 9);
+    assertClose(pdf.pageWidthMm, s.widthMm, 0.2, `${s.name} pageWidthMm`);
+    assertClose(pdf.pageHeightMm, s.heightMm, 0.2, `${s.name} pageHeightMm`);
+    if (s.widthMm >= 120) {
+      assert.equal(pdf.rulerLengthMm, 100);
+    } else {
+      assert.ok(pdf.rulerLengthMm < 100 && pdf.rulerLengthMm >= 40);
+    }
+    assert.ok(pdf.printerLimitationNote && pdf.printerLimitationNote.length > 0);
+  }
+});
+
+console.log(`\nTotal Stage 2B.1.1 passed: ${passed}`);
+console.log('Note: Automated tests use synthetic geometry and exact PDF metadata inspection.');
+console.log('They do NOT substitute for physical printed-sheet overhead camera validation.');

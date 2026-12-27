@@ -29,6 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AlignmentValidationSession,
   ArBoardDetectionController,
   ArDetectionDiagnosticsRecorder,
   ArRegistrationBoard,
@@ -42,12 +43,21 @@ import {
   DrawingSurfaceGeometry,
   MarkerCornerId,
   PaperSurfaceSource,
+  Point2DPx,
+  ValidationTargetId,
   buildAlignmentCacheSignature,
   computeBoardAlignment,
   computeVideoDisplayRect,
+  createAlignmentValidationSession,
+  mapClientPointToImagePx,
   mapImagePointToDisplay,
+  recordValidationTap,
+  selectValidationTarget,
+  syncValidationSessionWithTracking,
+  transformPoint,
 } from '../../ar';
 import AlignmentStatusSection from './AlignmentStatusSection';
+import AlignmentValidationPanel from './AlignmentValidationPanel';
 import DiagnosticsPanel from './DiagnosticsPanel';
 
 interface OverheadCameraScreenProps {
@@ -59,6 +69,10 @@ interface OverheadCameraScreenProps {
   paperSurfaceSource?: PaperSurfaceSource;
   /** Optional project name for studio workflow context. */
   projectName?: string | null;
+  /** Optional project ID for linking exported validation reports. */
+  projectId?: string | null;
+  /** Optional project calibration identifier for linking exported validation reports. */
+  calibrationId?: string | null;
   /** Return to the Advanced AR setup screen (stops camera cleanly). */
   onBack: () => void;
   /** Close the entire Advanced AR workflow (stops camera cleanly). */
@@ -271,16 +285,147 @@ function drawPaperAlignmentOverlay(
 }
 
 /**
+ * Extract native camera-image marker centers keyed by board corner ID.
+ */
+function extractMarkerCenters(
+  result: BoardDetectionResult | null
+): Partial<Record<MarkerCornerId, Point2DPx>> | null {
+  if (!result || result.detectedMarkers.length === 0) return null;
+  const out: Partial<Record<MarkerCornerId, Point2DPx>> = {};
+  for (const m of result.detectedMarkers) {
+    out[m.corner] = { x: m.center.x, y: m.center.y };
+  }
+  return out;
+}
+
+/**
+ * Draw the nine Stage 2B.1.1 physical validation target crosshairs (predicted
+ * positions from the live homography) plus any recorded observed tap positions
+ * connected by error vector lines. Hidden when live homography is unavailable
+ * so stale crosshairs are never shown.
+ */
+function drawValidationTargetOverlay(
+  ctx: CanvasRenderingContext2D,
+  session: AlignmentValidationSession | null,
+  alignment: BoardAlignmentDiagnostics | null,
+  mapPt: (x: number, y: number) => { x: number; y: number }
+): void {
+  if (!session || session.status === 'idle' || session.status === 'invalidated-board-moved') {
+    return;
+  }
+  if (!alignment || !alignment.valid || !alignment.boardToImage) {
+    return;
+  }
+
+  ctx.save();
+  ctx.font = 'bold 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textBaseline = 'middle';
+
+  for (const t of session.targets) {
+    const predictedImg = transformPoint(alignment.boardToImage, {
+      x: t.boardMm.xMm,
+      y: t.boardMm.yMm,
+    });
+    if (!predictedImg) continue;
+
+    const p = mapPt(predictedImg.x, predictedImg.y);
+    const m = session.measurements[t.id];
+    const isActive = session.status === 'active' && session.activeTargetId === t.id;
+
+    // Color distinguishes active target (fuchsia), measured (emerald), pending (slate/cyan)
+    const color = isActive ? '#e879f9' : m ? '#34d399' : '#67e8f9';
+    const arm = isActive ? 14 : 9;
+    const gap = isActive ? 4 : 3;
+
+    // If measured, draw thin error line from predicted position to actual tapped centre
+    if (m) {
+      const obs = mapPt(m.observedImagePx.x, m.observedImagePx.y);
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(obs.x, obs.y);
+      ctx.strokeStyle = 'rgba(244, 114, 182, 0.9)';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([]);
+      ctx.stroke();
+
+      // Observed tap hollow ring
+      ctx.beginPath();
+      ctx.arc(obs.x, obs.y, 4, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.8)';
+      ctx.fill();
+      ctx.strokeStyle = '#f472b6';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+    }
+
+    // Active target highlight halo
+    if (isActive) {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 17, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(232, 121, 249, 0.65)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Split crosshair arms around predicted position
+    ctx.strokeStyle = color;
+    ctx.lineWidth = isActive ? 2.2 : 1.6;
+    ctx.beginPath();
+    ctx.moveTo(p.x - arm, p.y);
+    ctx.lineTo(p.x - gap, p.y);
+    ctx.moveTo(p.x + gap, p.y);
+    ctx.lineTo(p.x + arm, p.y);
+    ctx.moveTo(p.x, p.y - arm);
+    ctx.lineTo(p.x, p.y - gap);
+    ctx.moveTo(p.x, p.y + gap);
+    ctx.lineTo(p.x, p.y + arm);
+    ctx.stroke();
+
+    // Small center ring
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, isActive ? 3.5 : 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = isActive ? 'rgba(232, 121, 249, 0.35)' : 'rgba(2, 6, 23, 0.75)';
+    ctx.fill();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Compact label badge offset below-right of crosshair
+    const label = m ? `${t.id} ${m.errorMm.toFixed(1)}mm` : t.id;
+    const textW = ctx.measureText(label).width;
+    const bw = textW + 6;
+    const bh = 13;
+    const bx = p.x + 8;
+    const by = p.y - arm - 4;
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.88)';
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, bh, 3);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = color;
+    ctx.textAlign = 'left';
+    ctx.fillText(label, bx + 3, by + bh / 2 + 0.3);
+  }
+  ctx.restore();
+}
+
+/**
  * Render marker outlines, semantic corner labels (TL/TR/BR/BL), rotation anchor dots,
- * unknown-marker warnings, and (separately) the Stage 2B.1 projected paper boundary
- * directly onto the overlay canvas — outside React state.
+ * unknown-marker warnings, the Stage 2B.1 projected paper boundary, and the
+ * optional Stage 2B.1.1 validation crosshair targets directly onto the overlay canvas.
  */
 function drawDetectionOverlay(
   canvas: HTMLCanvasElement,
   video: HTMLVideoElement,
   result: BoardDetectionResult | null,
   alignment: BoardAlignmentDiagnostics | null,
-  showPaperOverlay: boolean
+  showPaperOverlay: boolean,
+  validationSession: AlignmentValidationSession | null = null
 ): void {
   const rect = canvas.getBoundingClientRect();
   const cssW = Math.max(1, Math.round(rect.width));
@@ -314,6 +459,11 @@ function drawDetectionOverlay(
   // 0. Draw Stage 2B.1 projected paper boundary layer beneath marker badges
   if (showPaperOverlay) {
     drawPaperAlignmentOverlay(ctx, alignment, mapPt);
+  }
+
+  // 0b. Draw Stage 2B.1.1 predicted validation target crosshairs above paper boundary
+  if (validationSession) {
+    drawValidationTargetOverlay(ctx, validationSession, alignment, mapPt);
   }
 
   // 1. Draw subtle dashed connecting frame when all 4 matched board markers are present
@@ -477,6 +627,8 @@ export default function OverheadCameraScreen({
   drawingSurface,
   paperSurfaceSource = 'board-reference',
   projectName,
+  projectId = null,
+  calibrationId = null,
   onBack,
   onClose,
 }: OverheadCameraScreenProps) {
@@ -489,6 +641,7 @@ export default function OverheadCameraScreen({
   const recorderRef = useRef<ArDetectionDiagnosticsRecorder | null>(null);
   const latestResultRef = useRef<BoardDetectionResult | null>(null);
   const latestAlignmentRef = useRef<BoardAlignmentDiagnostics | null>(null);
+  const validationSessionRef = useRef<AlignmentValidationSession | null>(null);
   const alignmentCacheRef = useRef<{
     sig: string;
     alignment: BoardAlignmentDiagnostics;
@@ -513,6 +666,12 @@ export default function OverheadCameraScreen({
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [uiResult, setUiResult] = useState<BoardDetectionResult | null>(null);
   const [uiAlignment, setUiAlignment] = useState<BoardAlignmentDiagnostics | null>(null);
+  const [validationSession, setValidationSession] =
+    useState<AlignmentValidationSession | null>(null);
+  const [validationTapFeedback, setValidationTapFeedback] = useState<{
+    type: 'error' | 'info';
+    text: string;
+  } | null>(null);
   const [showPaperOverlay, setShowPaperOverlay] = useState<boolean>(true);
   const [detectorError, setDetectorError] = useState<string | null>(null);
   const [isPaused, setIsPaused] = useState<boolean>(false);
@@ -579,6 +738,24 @@ export default function OverheadCameraScreen({
           }
           latestAlignmentRef.current = alignment;
 
+          // Sync Stage 2B.1.1 physical validation session with live tracking / board movement
+          const currentValidation = validationSessionRef.current;
+          if (currentValidation) {
+            const nextValidation = syncValidationSessionWithTracking(currentValidation, {
+              alignment,
+              markerCentersPx: extractMarkerCenters(result),
+            });
+            validationSessionRef.current = nextValidation;
+            if (
+              nextValidation.status !== currentValidation.status ||
+              nextValidation.pauseReason !== currentValidation.pauseReason ||
+              nextValidation.invalidationReason !== currentValidation.invalidationReason ||
+              Boolean(nextValidation.baselinePose) !== Boolean(currentValidation.baselinePose)
+            ) {
+              setValidationSession(nextValidation);
+            }
+          }
+
           // Draw overlay immediately via refs without triggering React re-renders
           const video = videoRef.current;
           const canvas = overlayCanvasRef.current;
@@ -588,7 +765,8 @@ export default function OverheadCameraScreen({
               video,
               result,
               alignment,
-              showPaperOverlayRef.current
+              showPaperOverlayRef.current,
+              validationSessionRef.current
             );
           }
 
@@ -643,6 +821,13 @@ export default function OverheadCameraScreen({
         lastUiSignatureRef.current = '';
         setUiResult(null);
         setUiAlignment(null);
+        if (validationSessionRef.current) {
+          const paused = syncValidationSessionWithTracking(validationSessionRef.current, {
+            alignment: null,
+          });
+          validationSessionRef.current = paused;
+          setValidationSession(paused);
+        }
         clearOverlay();
       }
     });
@@ -671,6 +856,9 @@ export default function OverheadCameraScreen({
     activeSurfaceSourceRef.current = paperSurfaceSource;
     alignmentCacheRef.current = null;
     latestAlignmentRef.current = null;
+    validationSessionRef.current = null;
+    setValidationSession(null);
+    setValidationTapFeedback(null);
     setUiAlignment(null);
   }, [board, activeSurface, paperSurfaceSource]);
 
@@ -684,10 +872,11 @@ export default function OverheadCameraScreen({
         video,
         latestResultRef.current,
         latestAlignmentRef.current,
-        showPaperOverlay
+        showPaperOverlay,
+        validationSessionRef.current
       );
     }
-  }, [showPaperOverlay]);
+  }, [showPaperOverlay, validationSession]);
 
   useEffect(() => {
     const controller = controllerRef.current;
@@ -699,6 +888,9 @@ export default function OverheadCameraScreen({
     latestResultRef.current = null;
     latestAlignmentRef.current = null;
     alignmentCacheRef.current = null;
+    validationSessionRef.current = null;
+    setValidationSession(null);
+    setValidationTapFeedback(null);
     setUiResult(null);
     setUiAlignment(null);
     clearOverlay();
@@ -729,7 +921,8 @@ export default function OverheadCameraScreen({
           video,
           latestResultRef.current,
           latestAlignmentRef.current,
-          showPaperOverlayRef.current
+          showPaperOverlayRef.current,
+          validationSessionRef.current
         );
       }
     };
@@ -785,6 +978,131 @@ export default function OverheadCameraScreen({
       setIsPaused(true);
     }
   };
+
+  const handleStartValidation = useCallback(() => {
+    const latestAlignment = latestAlignmentRef.current;
+    const latestResult = latestResultRef.current;
+    const session = createAlignmentValidationSession(
+      {
+        boardId: board.boardId,
+        projectId,
+        calibrationId,
+        drawingSurface: activeSurface,
+        paperSurfaceSource,
+        cameraResolution:
+          latestResult && latestResult.frameWidth > 0 && latestResult.frameHeight > 0
+            ? { width: latestResult.frameWidth, height: latestResult.frameHeight }
+            : cameraState.resolution,
+        devicePixelRatio:
+          typeof window !== 'undefined' ? window.devicePixelRatio || 1 : null,
+      },
+      true
+    );
+    const synced = syncValidationSessionWithTracking(session, {
+      alignment: latestAlignment,
+      markerCentersPx: extractMarkerCenters(latestResult),
+    });
+    validationSessionRef.current = synced;
+    setValidationSession(synced);
+    setValidationTapFeedback(null);
+  }, [board.boardId, projectId, calibrationId, activeSurface, paperSurfaceSource, cameraState.resolution]);
+
+  const handleCancelValidation = useCallback(() => {
+    validationSessionRef.current = null;
+    setValidationSession(null);
+    setValidationTapFeedback(null);
+  }, []);
+
+  const handleResetValidation = useCallback(() => {
+    handleStartValidation();
+  }, [handleStartValidation]);
+
+  const explicitRetakeTargetRef = useRef<ValidationTargetId | null>(null);
+
+  const handleSelectValidationTarget = useCallback(
+    (targetId: ValidationTargetId, allowRetake: boolean) => {
+      const current = validationSessionRef.current;
+      if (!current) return;
+      explicitRetakeTargetRef.current = allowRetake ? targetId : null;
+      const updated = selectValidationTarget(current, targetId, false);
+      validationSessionRef.current = updated;
+      setValidationSession(updated);
+      setValidationTapFeedback(
+        allowRetake
+          ? { type: 'info', text: `Retake ready — tap the actual printed centre of ${targetId}.` }
+          : null
+      );
+    },
+    []
+  );
+
+  const handleOverlayPointerUp = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      const session = validationSessionRef.current;
+      if (!session || session.status !== 'active' || !session.activeTargetId) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+      const canvas = overlayCanvasRef.current;
+      const latestAlignment = latestAlignmentRef.current;
+      const latestResult = latestResultRef.current;
+      if (!canvas) return;
+
+      const frameW = latestAlignment?.frameWidth || latestResult?.frameWidth || 0;
+      const frameH = latestAlignment?.frameHeight || latestResult?.frameHeight || 0;
+      const rect = canvas.getBoundingClientRect();
+
+      const mapped = mapClientPointToImagePx(
+        e.clientX,
+        e.clientY,
+        rect,
+        frameW,
+        frameH,
+        'contain'
+      );
+      if (!mapped.ok) {
+        setValidationTapFeedback({ type: 'error', text: mapped.message });
+        return;
+      }
+
+      const allowRetake = explicitRetakeTargetRef.current === session.activeTargetId;
+      const tapResult = recordValidationTap(
+        session,
+        session.activeTargetId,
+        mapped.imagePx,
+        latestAlignment,
+        {
+          allowRetake,
+          markerCentersPx: extractMarkerCenters(latestResult),
+        }
+      );
+
+      if (tapResult.ok) {
+        explicitRetakeTargetRef.current = null;
+      }
+
+      validationSessionRef.current = tapResult.session;
+      setValidationSession(tapResult.session);
+
+      if (!tapResult.ok) {
+        setValidationTapFeedback({ type: 'error', text: tapResult.message });
+        return;
+      }
+
+      setValidationTapFeedback(null);
+      const video = videoRef.current;
+      if (video && latestResult) {
+        drawDetectionOverlay(
+          canvas,
+          video,
+          latestResult,
+          latestAlignment,
+          showPaperOverlayRef.current,
+          tapResult.session
+        );
+      }
+    },
+    []
+  );
 
   const handleSafeBack = () => {
     controllerRef.current?.dispose();
@@ -929,8 +1247,34 @@ export default function OverheadCameraScreen({
           />
           <canvas
             ref={overlayCanvasRef}
-            className="absolute inset-0 w-full h-full pointer-events-none"
+            onPointerUp={handleOverlayPointerUp}
+            className={`absolute inset-0 w-full h-full ${
+              validationSession?.status === 'active' &&
+              validationSession.activeTargetId &&
+              cameraState.status === 'active'
+                ? 'pointer-events-auto cursor-crosshair touch-none'
+                : 'pointer-events-none'
+            }`}
           />
+
+          {/* Active Validation Tap Prompt Banner */}
+          {cameraState.status === 'active' &&
+            validationSession?.status === 'active' &&
+            validationSession.activeTargetId && (
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-lg bg-slate-950/90 border border-fuchsia-500/70 text-[11px] font-semibold text-fuchsia-100 pointer-events-none shadow-lg whitespace-nowrap">
+                Tap printed target centre:{' '}
+                <span className="font-mono text-fuchsia-300">
+                  {validationSession.activeTargetId}
+                </span>
+              </div>
+            )}
+
+          {cameraState.status === 'active' &&
+            validationSession?.status === 'paused-tracking-lost' && (
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-lg bg-amber-950/90 border border-amber-500/70 text-[11px] font-semibold text-amber-100 pointer-events-none shadow-lg whitespace-nowrap">
+                Validation paused — restore all 4 markers
+              </div>
+            )}
 
           {/* Non-active Camera State Overlay */}
           {cameraState.status !== 'active' && (
@@ -1151,6 +1495,20 @@ export default function OverheadCameraScreen({
             paperSurfaceSource={paperSurfaceSource}
             showPaperOverlay={showPaperOverlay}
             onTogglePaperOverlay={() => setShowPaperOverlay((prev) => !prev)}
+          />
+
+          {/* Stage 2B.1.1 Physical Alignment Accuracy Test */}
+          <AlignmentValidationPanel
+            boardId={board.boardId}
+            projectName={projectName}
+            drawingSurface={activeSurface}
+            alignment={uiAlignment}
+            session={validationSession}
+            tapFeedback={validationTapFeedback}
+            onStartValidation={handleStartValidation}
+            onCancelValidation={handleCancelValidation}
+            onResetValidation={handleResetValidation}
+            onSelectTarget={handleSelectValidationTarget}
           />
 
           {/* Stage 2A.2 Diagnostics & Report Export */}

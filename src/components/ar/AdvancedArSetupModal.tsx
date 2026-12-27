@@ -616,12 +616,19 @@ export default function AdvancedArSetupModal({
         ? 'editor-preview'
         : 'board-reference';
 
+    const activeCalibrationId =
+      savedCalibration?.boardId === selectedBoard.boardId && workingProject
+        ? `${workingProject.id}:${savedCalibration.boardId}:${savedCalibration.updatedAt}`
+        : null;
+
     return (
       <OverheadCameraScreen
         board={selectedBoard}
         drawingSurface={activeSurface}
         paperSurfaceSource={activeSurfaceSource}
         projectName={workingProject?.name ?? null}
+        projectId={workingProject?.id ?? null}
+        calibrationId={activeCalibrationId}
         onBack={() => setShowCameraScreen(false)}
         onClose={() => {
           setShowCameraScreen(false);

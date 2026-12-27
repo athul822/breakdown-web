@@ -15,9 +15,11 @@ import { generateMarkerMatrix, getDictionarySpec } from './markerService';
 import {
   ArRegistrationBoard,
   ArRegistrationConfig,
+  DrawingSurfaceGeometry,
   MarkerCornerId,
   RegistrationMarker,
 } from './types';
+import { generateValidationTargets } from './alignmentValidationService';
 import { validateBoard, validateRegistrationConfig } from './validation';
 
 export type PdfExportFormat = 'a4-sheet' | 'assembled-board';
@@ -1359,6 +1361,298 @@ export function downloadRegistrationPdf(
       error:
         err?.message ||
         'Could not generate the printable PDF. Please check your dimensions and try again.',
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2B.1.1 — 3x3 Physical Alignment Accuracy Calibration Sheet PDF
+// ---------------------------------------------------------------------------
+
+export interface CalibrationSheetPdfOptions {
+  boardId?: string | null;
+  projectName?: string | null;
+  createdAt?: string;
+}
+
+export interface CalibrationSheetPdfResult {
+  doc: jsPDF;
+  filename: string;
+  pageCount: 1;
+  pageWidthMm: number;
+  pageHeightMm: number;
+  rulerLengthMm: number;
+  targetCount: 9;
+  printerLimitationNote: string | null;
+}
+
+/**
+ * Report honest physical printer limitations for a calibration sheet sized
+ * strictly to `drawingSurface` (never silently scaled to A4).
+ */
+export function getCalibrationSheetPrinterNote(
+  drawingSurface: DrawingSurfaceGeometry
+): string | null {
+  const w = drawingSurface.widthMm;
+  const h = drawingSurface.heightMm;
+  const shortSide = Math.min(w, h);
+  const longSide = Math.max(w, h);
+  const isA4Exact = Math.abs(shortSide - 210) < 0.5 && Math.abs(longSide - 297) < 0.5;
+
+  if (isA4Exact) {
+    return 'Matches ISO A4 (210 × 297 mm). Select Actual Size / 100% with scaling OFF. Standard printers have a small unprintable edge margin — corner targets sit at 10% inset so they stay printable.';
+  }
+  if (shortSide > 210.5 || longSide > 297.5) {
+    return `Requested exact sheet size (${w} × ${h} mm) is larger than ISO A4. A standard A4 printer cannot print this at 1:1 scale — use a matching paper size / large-format print shop, and do NOT enable Fit to Page.`;
+  }
+  return `Custom sheet size (${w} × ${h} mm) differs from ISO A4. Load exact-size paper or print at 100% / Actual Size on larger paper and trim accurately along the outer sheet border without scaling.`;
+}
+
+export function buildCalibrationSheetPdfFilename(
+  drawingSurface: DrawingSurfaceGeometry,
+  boardId?: string | null
+): string {
+  const safePaper = (drawingSurface.presetId || 'custom')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '');
+  const safeBoard = boardId ? `-${boardId.replace(/[^a-zA-Z0-9_-]/g, '')}` : '';
+  return `ar-alignment-calibration-sheet${safeBoard}-${safePaper}-${drawingSurface.widthMm}x${drawingSurface.heightMm}mm.pdf`;
+}
+
+/**
+ * Draw a single crisp, high-contrast crosshair target centred at `(cx, cy)` mm.
+ */
+function drawCalibrationCrosshairTarget(
+  doc: jsPDF,
+  cx: number,
+  cy: number,
+  idLabel: string,
+  coordLabel: string,
+  compact: boolean,
+  placeLabelAbove: boolean
+): void {
+  const armOuter = compact ? 5.2 : 7.0;
+  const gapInner = compact ? 1.0 : 1.3;
+  const ringR = compact ? 2.4 : 3.2;
+  const dotR = compact ? 0.35 : 0.45;
+
+  // White backing circle to keep target crisp over any hairline guides
+  doc.setFillColor(255, 255, 255);
+  doc.circle(cx, cy, armOuter + 0.6, 'F');
+
+  // Outer alignment ring
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(compact ? 0.25 : 0.32);
+  doc.circle(cx, cy, ringR, 'S');
+
+  // Four split crosshair arms leaving a clean sight window around the exact dot
+  doc.setLineWidth(compact ? 0.28 : 0.35);
+  doc.line(cx - armOuter, cy, cx - gapInner, cy);
+  doc.line(cx + gapInner, cy, cx + armOuter, cy);
+  doc.line(cx, cy - armOuter, cx, cy - gapInner);
+  doc.line(cx, cy + gapInner, cx, cy + armOuter);
+
+  // Pinpoint center dot
+  doc.setFillColor(0, 0, 0);
+  doc.circle(cx, cy, dotR, 'F');
+
+  // Label cleanly offset away from target centre
+  doc.setTextColor(0, 0, 0);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(compact ? 5.2 : 6.4);
+  const labelY = placeLabelAbove ? cy - armOuter - 3.0 : cy + armOuter + 3.0;
+  doc.text(idLabel, cx, labelY, { align: 'center' });
+
+  doc.setTextColor(65, 65, 65);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(compact ? 4.4 : 5.2);
+  const coordY = placeLabelAbove ? labelY + 2.1 : labelY + 2.3;
+  doc.text(coordLabel, cx, coordY, { align: 'center' });
+}
+
+/**
+ * Generate a standalone printable physical alignment calibration sheet PDF
+ * matching the EXACT configured drawing-surface dimensions (never hardcoded A4).
+ * Contains 9 high-contrast 3×3 crosshair targets at 10% / 50% / 90% X and Y.
+ */
+export function generateCalibrationSheetPdfDocument(
+  drawingSurface: DrawingSurfaceGeometry,
+  options: CalibrationSheetPdfOptions = {}
+): CalibrationSheetPdfResult {
+  const targets = generateValidationTargets(drawingSurface);
+  const w = drawingSurface.widthMm;
+  const h = drawingSurface.heightMm;
+
+  const orientation = w > h ? 'landscape' : 'portrait';
+  const shortSide = Math.min(w, h);
+  const longSide = Math.max(w, h);
+
+  const doc = new jsPDF({
+    orientation,
+    unit: 'mm',
+    format: [shortSide, longSide],
+    compress: true,
+  });
+
+  doc.setProperties({
+    title: `AR Alignment Calibration Sheet — ${drawingSurface.name} (${w} × ${h} mm)`,
+    subject: 'Stage 2B.1.1 9-target physical alignment accuracy validation sheet (1:1 scale)',
+    creator: 'Paint Breakdown',
+  });
+
+  if (options.createdAt) {
+    const dt = new Date(options.createdAt);
+    if (!Number.isNaN(dt.getTime())) {
+      doc.setCreationDate(dt);
+    }
+  }
+
+  const pageWidthMm = roundMm(doc.internal.pageSize.getWidth());
+  const pageHeightMm = roundMm(doc.internal.pageSize.getHeight());
+  const compact = Math.min(w, h) < 160;
+  const printerLimitationNote = getCalibrationSheetPrinterNote(drawingSurface);
+
+  // Subtle dashed inner trim guide for printers printing onto a larger sheet
+  doc.setDrawColor(160, 160, 160);
+  doc.setLineWidth(0.2);
+  doc.setLineDashPattern([2, 2], 0);
+  doc.rect(0.3, 0.3, pageWidthMm - 0.6, pageHeightMm - 0.6, 'S');
+  doc.setLineDashPattern([], 0);
+
+  // Exact corner edge brackets
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.35);
+  const cornerArm = compact ? 4 : 6;
+  drawCornerBracket(doc, 0, 0, 1, 1, cornerArm);
+  drawCornerBracket(doc, pageWidthMm, 0, -1, 1, cornerArm);
+  drawCornerBracket(doc, pageWidthMm, pageHeightMm, -1, -1, cornerArm);
+  drawCornerBracket(doc, 0, pageHeightMm, 1, -1, cornerArm);
+
+  // Compact top header (kept strictly above the 10% target row!)
+  const headerTopY = compact ? 4.0 : 6.0;
+  doc.setTextColor(0, 0, 0);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(compact ? 6.0 : 8.2);
+  doc.text(
+    'PHYSICAL ALIGNMENT CALIBRATION SHEET — 100% / ACTUAL SIZE ONLY',
+    pageWidthMm / 2,
+    headerTopY,
+    { align: 'center' }
+  );
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(compact ? 4.6 : 5.9);
+  doc.setTextColor(45, 45, 45);
+  const metaParts = [
+    `Paper: ${drawingSurface.name} (${w} × ${h} mm)`,
+    options.boardId ? `Board: ${options.boardId}` : null,
+    options.projectName ? `Project: ${options.projectName}` : null,
+    'DO NOT FIT TO PAGE / SCALE',
+  ].filter(Boolean);
+  doc.text(metaParts.join('  |  '), pageWidthMm / 2, headerTopY + (compact ? 2.5 : 3.4), {
+    align: 'center',
+  });
+
+  // Draw subtle light 3x3 alignment grid hairlines connecting target centres
+  doc.setDrawColor(215, 215, 215);
+  doc.setLineWidth(0.15);
+  doc.setLineDashPattern([1.2, 1.5], 0);
+  for (const frac of [0.1, 0.5, 0.9]) {
+    doc.line(w * frac, h * 0.1, w * frac, h * 0.9);
+    doc.line(w * 0.1, h * frac, w * 0.9, h * frac);
+  }
+  doc.setLineDashPattern([], 0);
+
+  // Draw the 9 exact physical targets
+  for (const t of targets) {
+    drawCalibrationCrosshairTarget(
+      doc,
+      t.paperMm.xMm,
+      t.paperMm.yMm,
+      `${t.id} · ${t.label}`,
+      `(${t.paperMm.xMm.toFixed(1)}, ${t.paperMm.yMm.toFixed(1)}) mm`,
+      compact,
+      t.row === 2
+    );
+  }
+
+  // Verification ruler near bottom edge (strictly below the 90% row)
+  const maxRulerThatFits = Math.max(40, Math.floor((pageWidthMm - 24) / 10) * 10);
+  const rulerLengthMm = pageWidthMm >= 120 ? 100 : maxRulerThatFits;
+  const rulerX = (pageWidthMm - rulerLengthMm) / 2;
+  const rulerY = pageHeightMm - (compact ? 7.0 : 9.8);
+
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.3);
+  doc.line(rulerX, rulerY, rulerX + rulerLengthMm, rulerY);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(compact ? 4.4 : 5.4);
+  doc.setTextColor(0, 0, 0);
+
+  for (let mm = 0; mm <= rulerLengthMm; mm += 5) {
+    const isMajor = mm % 10 === 0;
+    const isHalf = mm % 50 === 0;
+    const tickH = isHalf ? (compact ? 2.4 : 3.2) : isMajor ? (compact ? 1.8 : 2.4) : 1.2;
+    const tx = rulerX + mm;
+    doc.line(tx, rulerY - tickH, tx, rulerY);
+    if (isMajor && (mm === 0 || mm === rulerLengthMm || mm % 20 === 0)) {
+      doc.text(`${mm}`, tx, rulerY + (compact ? 1.9 : 2.2), { align: 'center' });
+    }
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(compact ? 4.3 : 5.4);
+  const scaleText =
+    rulerLengthMm === 100
+      ? 'SCALE CHECK: Measure 0 to 100 mm with a ruler — must equal exactly 100 mm (print at 100%, no scaling)'
+      : `SCALE CHECK: Paper width (${w} mm) cannot fit 100 mm ruler — verify 0 to ${rulerLengthMm} mm equals exactly ${rulerLengthMm} mm`;
+  doc.text(scaleText, pageWidthMm / 2, rulerY - (compact ? 3.2 : 4.2), { align: 'center' });
+
+  // Printer limitation note on bottom line
+  if (printerLimitationNote) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(compact ? 3.6 : 4.4);
+    doc.setTextColor(80, 80, 80);
+    doc.text(
+      printerLimitationNote,
+      pageWidthMm / 2,
+      pageHeightMm - (compact ? 2.0 : 3.0),
+      { align: 'center', maxWidth: pageWidthMm - 12 }
+    );
+  }
+
+  return {
+    doc,
+    filename: buildCalibrationSheetPdfFilename(drawingSurface, options.boardId),
+    pageCount: 1,
+    pageWidthMm,
+    pageHeightMm,
+    rulerLengthMm,
+    targetCount: 9,
+    printerLimitationNote,
+  };
+}
+
+/**
+ * Generate and download the printable 1:1 3x3 calibration sheet PDF in the browser.
+ */
+export function downloadCalibrationSheetPdf(
+  drawingSurface: DrawingSurfaceGeometry,
+  options: CalibrationSheetPdfOptions = {}
+): PdfDownloadResult {
+  try {
+    const result = generateCalibrationSheetPdfDocument(drawingSurface, options);
+    result.doc.save(result.filename);
+    return {
+      ok: true,
+      filename: result.filename,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      error:
+        err?.message ||
+        'Could not generate the calibration sheet PDF. Check the configured paper dimensions.',
     };
   }
 }
