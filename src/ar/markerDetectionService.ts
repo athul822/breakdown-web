@@ -442,6 +442,7 @@ export function matchBoardMarkers(params: {
   processingMs: number;
   usedMirrorPass: boolean;
   stabilityTracker: BoardDetectionStabilityTracker;
+  passConflict?: string | null;
   timestampIso?: string;
   error?: string;
 }): BoardDetectionResult {
@@ -453,6 +454,7 @@ export function matchBoardMarkers(params: {
     processingMs,
     usedMirrorPass,
     stabilityTracker,
+    passConflict = null,
     timestampIso = new Date().toISOString(),
     error,
   } = params;
@@ -538,15 +540,25 @@ export function matchBoardMarkers(params: {
     }
   }
 
-  const orientation = analyzeBoardOrientation({
+  const baseOrientation = analyzeBoardOrientation({
     matchedByCorner,
     hasDuplicateConflict: duplicateIds.length > 0,
     duplicateIds,
   });
 
+  const orientation: BoardOrientationAnalysis = passConflict
+    ? {
+        ...baseOrientation,
+        orientationStatus: 'ambiguous',
+        ambiguityReason: passConflict,
+      }
+    : baseOrientation;
+
   // Determine raw single-frame detection status
   let frameStatus: BoardDetectionStatus;
-  if (detectedMarkers.length === 4) {
+  if (passConflict) {
+    frameStatus = 'board-orientation-ambiguous';
+  } else if (detectedMarkers.length === 4) {
     frameStatus =
       orientation.orientationStatus === 'ambiguous'
         ? 'board-orientation-ambiguous'
@@ -614,6 +626,74 @@ export function mirrorRgbaHorizontally(
 }
 
 /**
+ * Transform raw corners detected on a horizontally mirrored frame back into
+ * native camera-image coordinates: reflect X (`width - 1 - x`) and reorder
+ * from mirrored detector order `[TR, TL, BL, BR]` to native camera-image order
+ * `[TL, TR, BR, BL]` via permutation `[1, 0, 3, 2]`.
+ */
+export function transformMirroredMarkerCorners(
+  corners: readonly Point2DPx[],
+  frameWidth: number
+): [Point2DPx, Point2DPx, Point2DPx, Point2DPx] {
+  const reflected = corners.slice(0, 4).map((pt) => ({
+    x: frameWidth - 1 - pt.x,
+    y: pt.y,
+  }));
+  return [reflected[1], reflected[0], reflected[3], reflected[2]];
+}
+
+function getDistinctExpectedIds(
+  markers: readonly RawDetectedMarker[],
+  expectedSet: ReadonlySet<number>
+): number[] {
+  const seen = new Set<number>();
+  for (const m of markers) {
+    if (expectedSet.has(m.id)) seen.add(m.id);
+  }
+  return Array.from(seen).sort((a, b) => a - b);
+}
+
+/**
+ * Shared normal vs. mirrored pass selection algorithm (mirrored verbatim in
+ * `public/vendor/js-aruco2/arucoWorker.js`):
+ *   - Count distinct expected board marker IDs in each pass.
+ *   - Prefer the pass with strictly more distinct expected marker IDs.
+ *   - Never merge duplicate detections of the same physical board across passes.
+ *   - If both passes match an equal non-zero number of expected markers, treat
+ *     as genuinely contradictory and return `passConflict` so ambiguity is reported.
+ */
+export function selectBestDetectionPass(
+  normalMarkers: RawDetectedMarker[],
+  mirrorMarkers: RawDetectedMarker[],
+  expectedSet: ReadonlySet<number>
+): { markers: RawDetectedMarker[]; passConflict: string | null } {
+  const normalIds = getDistinctExpectedIds(normalMarkers, expectedSet);
+  const mirrorIds = getDistinctExpectedIds(mirrorMarkers, expectedSet);
+  const normalCount = normalIds.length;
+  const mirrorCount = mirrorIds.length;
+
+  if (normalCount > mirrorCount) {
+    return { markers: normalMarkers, passConflict: null };
+  }
+  if (mirrorCount > normalCount) {
+    return { markers: mirrorMarkers, passConflict: null };
+  }
+  if (normalCount === 0) {
+    return {
+      markers: normalMarkers.length > 0 ? normalMarkers : mirrorMarkers,
+      passConflict: null,
+    };
+  }
+
+  return {
+    markers: normalMarkers.concat(mirrorMarkers),
+    passConflict: `Normal and mirrored detection passes matched an equal number of board markers (${normalCount} vs ${mirrorCount}): normal [${normalIds.join(
+      ', '
+    )}], mirrored [${mirrorIds.join(', ')}].`,
+  };
+}
+
+/**
  * Helper to create a `FrameDetectorBackend` wrapping an already-loaded `js-aruco2`
  * `AR.Detector` constructor (used by Node automated tests and non-worker fallbacks).
  */
@@ -659,19 +739,13 @@ export function createJsArucoInlineBackend(ARModule: {
       id: m.id,
       hammingDistance: typeof m.hammingDistance === 'number' ? m.hammingDistance : 0,
       mirrored,
-      corners: m.corners.slice(0, 4).map((pt) => ({
-        x: mirrored ? width - 1 - pt.x : pt.x,
-        y: pt.y,
-      })) as [Point2DPx, Point2DPx, Point2DPx, Point2DPx],
+      corners: mirrored
+        ? transformMirroredMarkerCorners(m.corners, width)
+        : (m.corners.slice(0, 4).map((pt) => ({
+            x: pt.x,
+            y: pt.y,
+          })) as [Point2DPx, Point2DPx, Point2DPx, Point2DPx]),
     }));
-
-  const countMatched = (list: RawDetectedMarker[], expectedSet: Set<number>): number => {
-    const seen = new Set<number>();
-    for (const m of list) {
-      if (expectedSet.has(m.id)) seen.add(m.id);
-    }
-    return seen.size;
-  };
 
   return {
     detectFrame({
@@ -689,12 +763,13 @@ export function createJsArucoInlineBackend(ARModule: {
 
       const normalRaw = detector.detect({ width, height, data });
       const normalMarkers = mapRaw(normalRaw, false, width);
-      const normalMatched = countMatched(normalMarkers, expectedSet);
+      const normalMatchedCount = getDistinctExpectedIds(normalMarkers, expectedSet).length;
 
-      let markers = normalMarkers;
+      let selectedMarkers = normalMarkers;
+      let passConflict: string | null = null;
       let usedMirrorPass = false;
 
-      if (enableMirrorFallback && normalMatched < 4) {
+      if (enableMirrorFallback && normalMatchedCount < 4) {
         if (!mirrorBuf || mirrorBuf.length < data.length) {
           mirrorBuf = new Uint8ClampedArray(data.length);
         }
@@ -703,18 +778,17 @@ export function createJsArucoInlineBackend(ARModule: {
         const mirrorRaw = detector.detect({ width, height, data: dst });
         usedMirrorPass = true;
         const mirrorMarkers = mapRaw(mirrorRaw, true, width);
-        const mirrorMatched = countMatched(mirrorMarkers, expectedSet);
 
-        if (mirrorMarkers.length > 0 && mirrorMatched > 0) {
-          markers =
-            normalMatched === 0 ? mirrorMarkers : normalMarkers.concat(mirrorMarkers);
-        }
+        const chosen = selectBestDetectionPass(normalMarkers, mirrorMarkers, expectedSet);
+        selectedMarkers = chosen.markers;
+        passConflict = chosen.passConflict;
       }
 
       const end = typeof performance !== 'undefined' ? performance.now() : Date.now();
       return {
-        markers,
+        markers: selectedMarkers,
         usedMirrorPass,
+        passConflict,
         processingMs: end - start,
       };
     },
@@ -729,12 +803,39 @@ export function createJsArucoInlineBackend(ARModule: {
 // Browser Web Worker Backend (loads vendored js-aruco2 off main thread)
 // ---------------------------------------------------------------------------
 
+export interface WorkerLike {
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+  terminate(): void;
+  addEventListener(type: 'message', listener: (event: MessageEvent) => void): void;
+  addEventListener(type: 'error', listener: (event: ErrorEvent) => void): void;
+}
+
+export interface WorkerDetectorBackendOptions {
+  workerUrl?: string;
+  /** Optional custom worker factory (used to load the real arucoWorker.js inside Node VM tests). */
+  workerFactory?: (url: string) => WorkerLike;
+}
+
 export function createWorkerDetectorBackend(
-  workerUrl: string = '/vendor/js-aruco2/arucoWorker.js'
+  urlOrOptions: string | WorkerDetectorBackendOptions = '/vendor/js-aruco2/arucoWorker.js'
 ): FrameDetectorBackend {
-  let worker: Worker | null = null;
+  const options: WorkerDetectorBackendOptions =
+    typeof urlOrOptions === 'string' ? { workerUrl: urlOrOptions } : urlOrOptions;
+  const workerUrl = options.workerUrl ?? '/vendor/js-aruco2/arucoWorker.js';
+  const createWorker =
+    options.workerFactory ??
+    ((url: string): WorkerLike => {
+      if (typeof Worker === 'undefined') {
+        throw new Error('Web Workers are not supported in this browser.');
+      }
+      return new Worker(url);
+    });
+
+  let worker: WorkerLike | null = null;
   let disposed = false;
+  let isReady = false;
   let readyPromise: Promise<void> | null = null;
+  let rejectInit: ((err: Error) => void) | null = null;
   let nextRequestId = 1;
   const pending = new Map<
     number,
@@ -743,32 +844,76 @@ export function createWorkerDetectorBackend(
     }
   >();
 
+  const settleAllPending = (errorMessage?: string) => {
+    for (const [, entry] of pending.entries()) {
+      entry.resolve({
+        markers: [],
+        usedMirrorPass: false,
+        passConflict: null,
+        processingMs: 0,
+        ...(errorMessage ? { error: errorMessage } : {}),
+      });
+    }
+    pending.clear();
+  };
+
+  const teardownWorker = () => {
+    isReady = false;
+    readyPromise = null;
+    rejectInit = null;
+    if (worker) {
+      const current = worker;
+      worker = null;
+      try {
+        current.terminate();
+      } catch {
+        // Ignore terminate errors
+      }
+    }
+  };
+
+  const failWorker = (message: string) => {
+    const err = new Error(message);
+    const pendingReject = rejectInit;
+    settleAllPending(message);
+    teardownWorker();
+    if (pendingReject) {
+      pendingReject(err);
+    }
+  };
+
   const ensureWorker = (): Promise<void> => {
+    if (isReady && worker) return Promise.resolve();
     if (readyPromise) return readyPromise;
+
     readyPromise = new Promise<void>((resolve, reject) => {
-      if (typeof Worker === 'undefined') {
-        reject(new Error('Web Workers are not supported in this browser.'));
+      rejectInit = reject;
+      try {
+        worker = createWorker(workerUrl);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        teardownWorker();
+        reject(new Error(message));
         return;
       }
 
-      try {
-        worker = new Worker(workerUrl);
-      } catch (err) {
-        reject(err instanceof Error ? err : new Error(String(err)));
-        return;
-      }
+      const currentWorker = worker;
 
       const handleMessage = (event: MessageEvent) => {
+        if (worker !== currentWorker || disposed) return;
         const msg = event.data;
         if (!msg || typeof msg !== 'object') return;
 
         if (msg.type === 'ready') {
+          isReady = true;
+          rejectInit = null;
           resolve();
           return;
         }
         if (msg.type === 'fatal' || msg.type === 'error') {
-          const errorMsg = typeof msg.error === 'string' ? msg.error : 'Worker initialization failed.';
-          reject(new Error(errorMsg));
+          const errorMsg =
+            typeof msg.error === 'string' ? msg.error : 'Worker initialization failed.';
+          failWorker(errorMsg);
           return;
         }
         if (msg.type === 'result') {
@@ -778,6 +923,7 @@ export function createWorkerDetectorBackend(
           entry.resolve({
             markers: Array.isArray(msg.markers) ? msg.markers : [],
             usedMirrorPass: Boolean(msg.usedMirrorPass),
+            passConflict: typeof msg.passConflict === 'string' ? msg.passConflict : null,
             processingMs: typeof msg.processingMs === 'number' ? msg.processingMs : 0,
             ...(typeof msg.error === 'string' ? { error: msg.error } : {}),
           });
@@ -785,21 +931,13 @@ export function createWorkerDetectorBackend(
       };
 
       const handleError = (err: ErrorEvent) => {
+        if (worker !== currentWorker || disposed) return;
         const message = err?.message || 'ArUco detector worker crashed.';
-        for (const [, entry] of pending.entries()) {
-          entry.resolve({
-            markers: [],
-            usedMirrorPass: false,
-            processingMs: 0,
-            error: message,
-          });
-        }
-        pending.clear();
-        reject(new Error(message));
+        failWorker(message);
       };
 
-      worker.addEventListener('message', handleMessage);
-      worker.addEventListener('error', handleError);
+      currentWorker.addEventListener('message', handleMessage);
+      currentWorker.addEventListener('error', handleError);
 
       // Push single-source-of-truth dictionary hex codes to the worker
       const dictionariesPayload: Record<
@@ -815,7 +953,13 @@ export function createWorkerDetectorBackend(
         };
       }
 
-      worker.postMessage({ type: 'init', dictionaries: dictionariesPayload });
+      try {
+        currentWorker.postMessage({ type: 'init', dictionaries: dictionariesPayload });
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Failed to initialize ArUco detector worker.';
+        failWorker(message);
+      }
     });
 
     return readyPromise;
@@ -832,7 +976,7 @@ export function createWorkerDetectorBackend(
       enableMirrorFallback,
     }): Promise<RawDetectionFrameOutput> {
       if (disposed) {
-        return { markers: [], usedMirrorPass: false, processingMs: 0 };
+        return { markers: [], usedMirrorPass: false, passConflict: null, processingMs: 0 };
       }
       try {
         await ensureWorker();
@@ -840,12 +984,13 @@ export function createWorkerDetectorBackend(
         return {
           markers: [],
           usedMirrorPass: false,
+          passConflict: null,
           processingMs: 0,
           error: err instanceof Error ? err.message : 'Failed to initialize ArUco detector.',
         };
       }
       if (disposed || !worker) {
-        return { markers: [], usedMirrorPass: false, processingMs: 0 };
+        return { markers: [], usedMirrorPass: false, passConflict: null, processingMs: 0 };
       }
 
       const requestId = nextRequestId++;
@@ -877,6 +1022,7 @@ export function createWorkerDetectorBackend(
           resolve({
             markers: [],
             usedMirrorPass: false,
+            passConflict: null,
             processingMs: 0,
             error: err instanceof Error ? err.message : 'Failed to dispatch frame to detector worker.',
           });
@@ -884,20 +1030,14 @@ export function createWorkerDetectorBackend(
       });
     },
     dispose() {
+      if (disposed) return;
       disposed = true;
-      for (const [, entry] of pending.entries()) {
-        entry.resolve({ markers: [], usedMirrorPass: false, processingMs: 0 });
+      const pendingReject = rejectInit;
+      settleAllPending();
+      teardownWorker();
+      if (pendingReject) {
+        pendingReject(new Error('ArUco detector worker was disposed.'));
       }
-      pending.clear();
-      if (worker) {
-        try {
-          worker.terminate();
-        } catch {
-          // Ignore terminate errors
-        }
-        worker = null;
-      }
-      readyPromise = null;
     },
   };
 }
@@ -1199,6 +1339,7 @@ export class ArBoardDetectionController {
         frameHeight: nativeH,
         processingMs: output.processingMs,
         usedMirrorPass: output.usedMirrorPass,
+        passConflict: output.passConflict,
         stabilityTracker: this.stabilityTracker,
         error: output.error,
       });

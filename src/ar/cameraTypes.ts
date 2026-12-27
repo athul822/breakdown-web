@@ -77,7 +77,11 @@ export interface CameraStartOptions {
 
 export interface RawDetectedMarker {
   id: number;
-  /** Corner coordinates in image pixel space: [marker TL, TR, BR, BL]. */
+  /**
+   * Corner coordinates in native camera-image pixel space: [TL, TR, BR, BL].
+   * For mirrored detections, X coordinates are reflected back into the original
+   * camera image and corners are reordered via [1, 0, 3, 2].
+   */
   corners: [Point2DPx, Point2DPx, Point2DPx, Point2DPx];
   /** Hamming distance returned by js-aruco2 (0 = exact bit match). */
   hammingDistance: number;
@@ -89,6 +93,8 @@ export interface RawDetectionFrameOutput {
   markers: RawDetectedMarker[];
   usedMirrorPass: boolean;
   processingMs: number;
+  /** Non-null when normal and mirrored passes produced equally strong contradictory matches. */
+  passConflict?: string | null;
   error?: string;
 }
 

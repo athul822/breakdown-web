@@ -64,14 +64,21 @@ function serializeMarkers(rawMarkers, mirrored, width) {
   var out = new Array(rawMarkers.length);
   for (var i = 0; i < rawMarkers.length; i++) {
     var m = rawMarkers[i];
-    var corners = new Array(4);
+    var reflected = new Array(4);
     for (var c = 0; c < 4; c++) {
       var pt = m.corners[c];
-      corners[c] = {
+      reflected[c] = {
         x: mirrored ? width - 1 - pt.x : pt.x,
         y: pt.y,
       };
     }
+    // After reflecting X back into camera-image space, reorder corners from
+    // mirrored detector order [TR, TL, BL, BR] to native camera-image order
+    // [TL, TR, BR, BL] via permutation [1, 0, 3, 2].
+    var corners = mirrored
+      ? [reflected[1], reflected[0], reflected[3], reflected[2]]
+      : reflected;
+
     out[i] = {
       id: m.id,
       hammingDistance: typeof m.hammingDistance === 'number' ? m.hammingDistance : 0,
@@ -82,17 +89,58 @@ function serializeMarkers(rawMarkers, mirrored, width) {
   return out;
 }
 
-function countMatchedExpected(rawMarkers, expectedSet) {
+function getDistinctExpectedIds(markers, expectedSet) {
   var seen = {};
-  var count = 0;
-  for (var i = 0; i < rawMarkers.length; i++) {
-    var id = rawMarkers[i].id;
+  var ids = [];
+  for (var i = 0; i < markers.length; i++) {
+    var id = markers[i].id;
     if (expectedSet[id] && !seen[id]) {
       seen[id] = true;
-      count++;
+      ids.push(id);
     }
   }
-  return count;
+  ids.sort(function (a, b) {
+    return a - b;
+  });
+  return ids;
+}
+
+function selectDetectionPass(normalMarkers, mirrorMarkers, expectedSet) {
+  var normalIds = getDistinctExpectedIds(normalMarkers, expectedSet);
+  var mirrorIds = getDistinctExpectedIds(mirrorMarkers, expectedSet);
+  var normalCount = normalIds.length;
+  var mirrorCount = mirrorIds.length;
+
+  if (normalCount > mirrorCount) {
+    return { markers: normalMarkers, passConflict: null };
+  }
+  if (mirrorCount > normalCount) {
+    return { markers: mirrorMarkers, passConflict: null };
+  }
+  if (normalCount === 0) {
+    // Neither pass matched expected board markers: pick whichever has unknown
+    // detections without duplicating them across passes.
+    return {
+      markers: normalMarkers.length > 0 ? normalMarkers : mirrorMarkers,
+      passConflict: null,
+    };
+  }
+
+  // Equal non-zero expected marker counts in both normal and mirrored passes:
+  // genuinely contradictory orientations — do not silently guess.
+  return {
+    markers: normalMarkers.concat(mirrorMarkers),
+    passConflict:
+      'Normal and mirrored detection passes matched an equal number of board markers (' +
+      normalCount +
+      ' vs ' +
+      mirrorCount +
+      '): normal [' +
+      normalIds.join(', ') +
+      '], mirrored [' +
+      mirrorIds.join(', ') +
+      '].',
+  };
 }
 
 self.onmessage = function (event) {
@@ -140,6 +188,7 @@ self.onmessage = function (event) {
         error: 'Detector not ready',
         markers: [],
         usedMirrorPass: false,
+        passConflict: null,
         processingMs: 0,
       });
       return;
@@ -164,30 +213,24 @@ self.onmessage = function (event) {
 
       var normalRaw = detector.detect({ width: width, height: height, data: srcData });
       var normalMarkers = serializeMarkers(normalRaw, false, width);
-      var normalMatched = countMatchedExpected(normalRaw, expectedSet);
+      var normalMatchedCount = getDistinctExpectedIds(normalMarkers, expectedSet).length;
 
-      var combinedMarkers = normalMarkers;
+      var selectedMarkers = normalMarkers;
+      var passConflict = null;
       var usedMirrorPass = false;
 
       // Only run the mirrored fallback pass when fewer than 4 expected board markers
-      // are visible in the normal orientation. This keeps steady-state overhead low
-      // while supporting horizontally flipped overhead webcam feeds automatically.
-      if (enableMirrorFallback && normalMatched < 4) {
+      // are visible in the normal orientation.
+      if (enableMirrorFallback && normalMatchedCount < 4) {
         var dstMirror = ensureMirrorBuffer(srcData.byteLength);
         flipRgbaHorizontally(srcData, dstMirror, width, height);
         var mirrorRaw = detector.detect({ width: width, height: height, data: dstMirror });
         usedMirrorPass = true;
-        var mirrorMatched = countMatchedExpected(mirrorRaw, expectedSet);
+        var mirrorMarkers = serializeMarkers(mirrorRaw, true, width);
 
-        if (mirrorRaw.length > 0 && mirrorMatched > 0) {
-          var mirrorMarkers = serializeMarkers(mirrorRaw, true, width);
-          if (normalMatched === 0) {
-            combinedMarkers = mirrorMarkers;
-          } else {
-            // Merge so mixed normal + mirrored detections are surfaced and flagged as ambiguous
-            combinedMarkers = normalMarkers.concat(mirrorMarkers);
-          }
-        }
+        var chosen = selectDetectionPass(normalMarkers, mirrorMarkers, expectedSet);
+        selectedMarkers = chosen.markers;
+        passConflict = chosen.passConflict;
       }
 
       var end = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
@@ -196,8 +239,9 @@ self.onmessage = function (event) {
         requestId: requestId,
         width: width,
         height: height,
-        markers: combinedMarkers,
+        markers: selectedMarkers,
         usedMirrorPass: usedMirrorPass,
+        passConflict: passConflict,
         processingMs: end - start,
       });
     } catch (err) {
@@ -208,6 +252,7 @@ self.onmessage = function (event) {
         error: err && err.message ? err.message : String(err),
         markers: [],
         usedMirrorPass: false,
+        passConflict: null,
         processingMs: errEnd - start,
       });
     }
