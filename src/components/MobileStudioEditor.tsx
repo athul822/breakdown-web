@@ -29,6 +29,7 @@ import {
   Loader2,
   RotateCcw,
   User as UserIcon,
+  Scan,
 } from 'lucide-react';
 import { User } from 'firebase/auth';
 import { StudioMode, ExportResolution } from './Toolbar';
@@ -113,6 +114,7 @@ interface MobileStudioEditorProps {
   onDownloadSvg: () => void;
   onDownloadOutline: () => void;
   onOpenTrace: (setup: TraceSetup) => void;
+  onOpenAdvancedAr?: () => void;
   onActiveSetupChange: (setup: TraceSetup) => void;
   onBackToUpload: () => void;
   onOpenProjects: () => void;
@@ -183,6 +185,7 @@ export default function MobileStudioEditor({
   onDownloadSvg,
   onDownloadOutline,
   onOpenTrace,
+  onOpenAdvancedAr,
   onActiveSetupChange,
   onBackToUpload,
   onOpenProjects,
@@ -1772,6 +1775,20 @@ export default function MobileStudioEditor({
                   <FolderOpen className="w-4 h-4 text-amber-400" />
                   <span>Save / Manage Projects</span>
                 </button>
+                {onOpenAdvancedAr && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveSheet(null);
+                      onOpenAdvancedAr();
+                    }}
+                    className="w-full flex items-center gap-3 px-4 py-3 rounded-xl bg-white/[0.06] text-xs font-semibold text-slate-100 cursor-pointer"
+                    style={{ minHeight: '48px' }}
+                  >
+                    <Scan className="w-4 h-4 text-amber-400" />
+                    <span>Advanced AR Registration Setup</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {

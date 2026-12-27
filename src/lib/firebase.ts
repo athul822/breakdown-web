@@ -129,7 +129,7 @@ export const saveProjectToFirestore = async (userId: string, project: BreakdownP
       }
     }
 
-    await setDoc(projectRef, {
+    const payload: Record<string, unknown> = {
       id: project.id,
       name: project.name,
       createdAt: project.createdAt,
@@ -142,7 +142,13 @@ export const saveProjectToFirestore = async (userId: string, project: BreakdownP
       outlineThreshold: project.outlineThreshold,
       selectedPaletteId: project.selectedPaletteId,
       userId: userId,
-    });
+    };
+
+    if (project.arRegistration) {
+      payload.arRegistration = project.arRegistration;
+    }
+
+    await setDoc(projectRef, payload);
   } catch (error) {
     console.error('Error saving project to Firestore:', error);
     throw error;
@@ -184,6 +190,7 @@ export const subscribeToUserProjects = (
           outlineOpacity: data.outlineOpacity,
           outlineThreshold: data.outlineThreshold,
           selectedPaletteId: data.selectedPaletteId,
+          ...(data.arRegistration ? { arRegistration: data.arRegistration } : {}),
         });
       });
       // Sort by updatedAt descending by default

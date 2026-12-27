@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { Layers, Palette as PaletteIcon, HelpCircle, Sliders, Image as ImageIcon, Sparkles, LogIn, LogOut, Cloud, CloudOff, User as UserIcon, FolderOpen, Save, Camera } from 'lucide-react';
+import { Layers, Palette as PaletteIcon, HelpCircle, Sliders, Image as ImageIcon, Sparkles, LogIn, LogOut, Cloud, CloudOff, User as UserIcon, FolderOpen, Save, Camera, Scan } from 'lucide-react';
 import Upload from '../components/Upload';
 import Toolbar, { StudioMode, ExportResolution } from '../components/Toolbar';
 import LayerViewer from '../components/LayerViewer';
@@ -14,6 +14,7 @@ import Coach from '../components/Coach';
 import PaletteManager from '../components/PaletteManager';
 import ProjectManager from '../components/ProjectManager';
 import TraceMode, { TraceSetup } from '../components/TraceMode';
+import AdvancedArSetupModal from '../components/ar/AdvancedArSetupModal';
 import { BreakdownProject } from '../types/project';
 
 import { loadImage, resizeImageToCanvas, compressBase64Image, LAB, rgbToLab, hexToRgb, labToRgb, rgbToHex } from '../utils/image';
@@ -112,6 +113,8 @@ export default function Home() {
   const [projects, setProjects] = useState<BreakdownProject[]>([]);
   const [showHomeProjectManager, setShowHomeProjectManager] = useState<boolean>(false);
   const [activeProject, setActiveProject] = useState<BreakdownProject | null>(null);
+  const [showAdvancedArSetup, setShowAdvancedArSetup] = useState<boolean>(false);
+  const [arTargetProject, setArTargetProject] = useState<BreakdownProject | null>(null);
 
   // Load from localStorage or Firestore based on user status
   useEffect(() => {
@@ -262,6 +265,38 @@ export default function Home() {
         throw err;
       }
     }
+  };
+
+  // Save Advanced AR registration changes without switching studio activeProject if editing a gallery project
+  const handleSaveArProject = async (project: BreakdownProject) => {
+    setProjects((prev) => {
+      const index = prev.findIndex((p) => p.id === project.id);
+      if (index >= 0) {
+        const next = [...prev];
+        next[index] = project;
+        return next;
+      }
+      return [project, ...prev];
+    });
+
+    if (!activeProject || activeProject.id === project.id) {
+      setActiveProject(project);
+    }
+    setArTargetProject(project);
+
+    if (user) {
+      try {
+        await saveProjectToFirestore(user.uid, project);
+      } catch (err) {
+        console.error('Failed to save Advanced AR registration to Firestore:', err);
+        throw err;
+      }
+    }
+  };
+
+  const handleOpenAdvancedArForProject = (project: BreakdownProject | null) => {
+    setArTargetProject(project);
+    setShowAdvancedArSetup(true);
   };
 
   // Delete project
@@ -1204,6 +1239,7 @@ export default function Home() {
           onDownloadSvg={handleDownloadSvg}
           onDownloadOutline={handleDownloadOutline}
           onOpenTrace={setTraceSetup}
+          onOpenAdvancedAr={() => handleOpenAdvancedArForProject(activeProject)}
           onActiveSetupChange={setActiveTraceSetup}
           onBackToUpload={handleBackToUpload}
           onOpenProjects={() => setShowHomeProjectManager(true)}
@@ -1400,6 +1436,15 @@ export default function Home() {
                   Trace Mode
                 </button>
                 <button
+                  onClick={() => handleOpenAdvancedArForProject(activeProject)}
+                  className="flex items-center gap-1.5 text-xs font-bold text-slate-200 hover:text-amber-300 px-4 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 rounded-lg transition cursor-pointer whitespace-nowrap"
+                  style={{ minHeight: '38px' }}
+                  title="Configure project-specific ArUco registration board and download printable A4 PDF"
+                >
+                  <Scan className="w-3.5 h-3.5 text-amber-500" />
+                  <span>Advanced AR</span>
+                </button>
+                <button
                   onClick={() => setShowHomeProjectManager(true)}
                   className="flex items-center gap-1.5 text-xs font-bold text-amber-400 hover:text-amber-300 px-4 py-2 bg-slate-950 hover:bg-slate-850 border border-slate-850 rounded-lg transition"
                   style={{ minHeight: '38px' }}
@@ -1541,6 +1586,10 @@ export default function Home() {
           onSaveProject={handleSaveProject}
           onDeleteProject={handleDeleteProject}
           onLoadProject={handleLoadProject}
+          onOpenAdvancedAr={(proj) => {
+            setShowHomeProjectManager(false);
+            handleOpenAdvancedArForProject(proj);
+          }}
           onClose={() => setShowHomeProjectManager(false)}
           activeProject={activeProject}
           currentStudioState={{
@@ -1552,6 +1601,23 @@ export default function Home() {
             outlineThreshold,
             selectedPaletteId,
           }}
+        />
+      )}
+      {showAdvancedArSetup && (
+        <AdvancedArSetupModal
+          project={arTargetProject}
+          currentStudioState={{
+            originalImage,
+            mode,
+            layersCount,
+            showOutline,
+            outlineOpacity,
+            outlineThreshold,
+            selectedPaletteId,
+          }}
+          isCloudSynced={!!user}
+          onSaveProject={handleSaveArProject}
+          onClose={() => setShowAdvancedArSetup(false)}
         />
       )}
     </div>

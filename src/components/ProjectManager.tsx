@@ -13,7 +13,8 @@ import {
   Image as ImageIcon,
   Check,
   Clock,
-  AlertCircle
+  AlertCircle,
+  Scan
 } from 'lucide-react';
 import { BreakdownProject } from '../types/project';
 import { StudioMode } from './Toolbar';
@@ -24,6 +25,7 @@ interface ProjectManagerProps {
   onSaveProject: (project: BreakdownProject) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
   onLoadProject: (project: BreakdownProject) => void;
+  onOpenAdvancedAr?: (project: BreakdownProject) => void;
   onClose: () => void;
   // Current studio state to allow saving
   currentStudioState: {
@@ -44,6 +46,7 @@ export default function ProjectManager({
   onSaveProject,
   onDeleteProject,
   onLoadProject,
+  onOpenAdvancedAr,
   onClose,
   currentStudioState,
   activeProject,
@@ -114,6 +117,9 @@ export default function ProjectManager({
         outlineOpacity: currentStudioState.outlineOpacity,
         outlineThreshold: currentStudioState.outlineThreshold,
         selectedPaletteId: currentStudioState.selectedPaletteId,
+        ...(isUpdating && activeProject.arRegistration
+          ? { arRegistration: activeProject.arRegistration }
+          : {}),
       };
 
       await onSaveProject(updatedProj);
@@ -417,16 +423,32 @@ export default function ProjectManager({
                             </div>
                           ) : (
                             <>
-                              <button
-                                onClick={() => {
-                                  onLoadProject(proj);
-                                  showToast(`Loaded project "${proj.name}"!`, 'success');
-                                }}
-                                className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-950 hover:bg-slate-850 text-amber-400 hover:text-amber-300 font-black rounded-xl text-[10px] transition border border-slate-800 cursor-pointer"
-                              >
-                                <FolderOpen className="w-3.5 h-3.5" />
-                                Open Breakdown
-                              </button>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <button
+                                  onClick={() => {
+                                    onLoadProject(proj);
+                                    showToast(`Loaded project "${proj.name}"!`, 'success');
+                                  }}
+                                  className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-950 hover:bg-slate-850 text-amber-400 hover:text-amber-300 font-black rounded-xl text-[10px] transition border border-slate-800 cursor-pointer whitespace-nowrap"
+                                >
+                                  <FolderOpen className="w-3.5 h-3.5" />
+                                  Open Breakdown
+                                </button>
+                                {onOpenAdvancedAr && (
+                                  <button
+                                    onClick={() => onOpenAdvancedAr(proj)}
+                                    className="flex items-center gap-1 px-2.5 py-1.5 bg-slate-950 hover:bg-slate-800 text-slate-200 hover:text-amber-300 font-bold rounded-xl text-[10px] transition border border-slate-800 cursor-pointer whitespace-nowrap"
+                                    title={
+                                      proj.arRegistration
+                                        ? `View AR board ${proj.arRegistration.boardId}`
+                                        : 'Set up Advanced AR registration markers'
+                                    }
+                                  >
+                                    <Scan className="w-3 h-3 text-amber-500" />
+                                    <span>{proj.arRegistration ? 'AR Board' : 'AR Setup'}</span>
+                                  </button>
+                                )}
+                              </div>
 
                               <div className="flex items-center gap-1">
                                 <button
