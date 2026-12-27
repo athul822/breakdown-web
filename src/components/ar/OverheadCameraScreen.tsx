@@ -745,6 +745,9 @@ export default function OverheadCameraScreen({
               alignment,
               markerCentersPx: extractMarkerCenters(result),
             });
+            if (nextValidation.status === 'invalidated-board-moved') {
+              explicitRetakeTargetRef.current = null;
+            }
             validationSessionRef.current = nextValidation;
             if (
               nextValidation.status !== currentValidation.status ||

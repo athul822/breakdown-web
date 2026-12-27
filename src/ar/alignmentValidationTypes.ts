@@ -15,6 +15,7 @@ import {
   BoardAlignmentDiagnostics,
   BoardAlignmentStatus,
   LeaveOneMarkerOutValidation,
+  Matrix3x3,
   PaperSurfaceSource,
   ReprojectionErrorStats,
 } from './homographyTypes';
@@ -111,9 +112,40 @@ export type AlignmentValidationStatus =
   | 'invalidated-board-moved'
   | 'complete';
 
+export type BoardMovementTrigger =
+  | 'none'
+  | 'physical-mm'
+  | 'emergency-px'
+  | 'rotation-deg'
+  | 'mirror-changed';
+
+export interface BoardMovementCheckResult {
+  moved: boolean;
+  trigger: BoardMovementTrigger;
+  reason: string | null;
+  /** Maximum physical marker-center displacement relative to baseline pose (mm). */
+  maxShiftMm: number | null;
+  /** Per-marker physical displacement relative to baseline pose (mm). */
+  perMarkerShiftMm: Partial<Record<MarkerCornerId, number>>;
+  /** Maximum image-space marker-center displacement relative to baseline pose (native px). */
+  maxShiftPx: number;
+  /** Board rotation delta relative to baseline pose (degrees). */
+  rotationShiftDeg: number | null;
+  /** Provisional physical movement threshold applied (mm). */
+  physicalThresholdMm: number;
+  /** Emergency pixel jump threshold applied (native px). */
+  emergencyPixelThresholdPx: number;
+  /** Rotation threshold applied (degrees). */
+  rotationThresholdDeg: number;
+}
+
 export interface BoardPoseBaseline {
   /** Native camera-image coordinates of the four matched board marker centers. */
   markerCentersPx: Record<MarkerCornerId, Point2DPx>;
+  /** Baseline inverse homography mapping native camera px -> physical board mm. */
+  imageToBoard: Matrix3x3 | null;
+  /** Baseline physical coordinates of the four marker centers recovered via baseline inverse homography (mm). */
+  markerBoardMm: Record<MarkerCornerId, Point2DMm> | null;
   mirrored: boolean | null;
   boardRotationDeg: number | null;
   capturedAt: string;
@@ -144,6 +176,13 @@ export interface AlignmentValidationSession {
   pauseReason: string | null;
   invalidationReason: string | null;
   baselinePose: BoardPoseBaseline | null;
+  lastMovementCheck: BoardMovementCheckResult | null;
+  /** Peak physical marker displacement observed during this session (mm). */
+  peakMovementMm: number | null;
+  /** Peak pixel marker displacement observed during this session (native px). */
+  peakMovementPx: number | null;
+  /** Count of previously recorded measurements cleared when board movement invalidated the session. */
+  invalidatedMeasurementCount: number;
   latestHomographySnapshot: ValidationHomographySnapshot | null;
   cameraResolution: { width: number; height: number } | null;
   devicePixelRatio: number | null;
@@ -204,6 +243,19 @@ export interface AlignmentValidationExportReport {
     status: AlignmentValidationStatus;
     startedAt: string;
     completedAt: string | null;
+    invalidationReason: string | null;
+    invalidatedMeasurementCount: number;
+  };
+  /** Board movement monitoring metrics used to guard measurement integrity. */
+  movementDetection: {
+    method: 'baseline-inverse-homography-marker-displacement';
+    isProvisionalThreshold: true;
+    physicalThresholdMm: number;
+    emergencyPixelThresholdPx: number;
+    rotationThresholdDeg: number;
+    peakMovementMm: number | null;
+    peakMovementPx: number | null;
+    lastCheck: BoardMovementCheckResult | null;
     invalidationReason: string | null;
   };
   /** Physically measured human-tapped alignment errors (strictly separate from homography fit/LOMO metrics). */
@@ -266,6 +318,11 @@ export interface ValidationSessionOptions {
 export interface AlignmentSyncInput {
   alignment: BoardAlignmentDiagnostics | null;
   markerCentersPx?: Partial<Record<MarkerCornerId, Point2DPx>> | null;
+  /** Provisional physical displacement threshold (mm). Default: 0.5 mm. */
+  movementThresholdMm?: number;
+  /** Emergency pixel jump threshold (native px). */
+  emergencyMovementThresholdPx?: number;
+  /** @deprecated Use emergencyMovementThresholdPx. Retained for compatibility. */
   movementThresholdPx?: number;
   rotationThresholdDeg?: number;
 }

@@ -279,11 +279,26 @@ export default function AlignmentValidationPanel({
           <div className="flex items-start gap-2">
             <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
             <div className="leading-snug">
-              <div className="font-bold">Measurements invalidated</div>
+              <div className="font-bold">
+                Measurements invalidated
+                {session.invalidatedMeasurementCount > 0
+                  ? ` (${session.invalidatedMeasurementCount} cleared)`
+                  : ''}
+              </div>
               <p className="text-[10px] opacity-90 mt-0.5">
                 {session.invalidationReason ||
                   'The registration board or camera moved during testing.'}
               </p>
+              {session.lastMovementCheck && (
+                <p className="text-[10px] font-mono text-red-200/80 mt-1 tabular-nums">
+                  Shift:{' '}
+                  {session.lastMovementCheck.maxShiftMm !== null
+                    ? `${session.lastMovementCheck.maxShiftMm.toFixed(2)} mm`
+                    : '—'}{' '}
+                  ({session.lastMovementCheck.maxShiftPx.toFixed(1)} px) · Trigger:{' '}
+                  {session.lastMovementCheck.trigger}
+                </p>
+              )}
             </div>
           </div>
           <button

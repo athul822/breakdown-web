@@ -15,6 +15,7 @@ import {
   AlignmentValidationExportReport,
   AlignmentValidationSession,
   AlignmentValidationStats,
+  BoardMovementCheckResult,
   BoardPoseBaseline,
   ValidationHomographySnapshot,
   ValidationSessionOptions,
@@ -32,10 +33,23 @@ import {
   transformPoint,
 } from './homographyService';
 import { BoardAlignmentDiagnostics, VideoFitMode } from './homographyTypes';
-import { DrawingSurfaceGeometry, MarkerCornerId } from './types';
+import { DrawingSurfaceGeometry, MarkerCornerId, Point2DMm } from './types';
 
-/** Default maximum allowed marker-center drift (native px) before invalidating an active test. */
-export const DEFAULT_BOARD_MOVEMENT_THRESHOLD_PX = 8;
+/**
+ * Initial PROVISIONAL physical board movement threshold (mm).
+ * This is a provisional guard for detecting physical shifts during validation,
+ * NOT a guaranteed system accuracy specification.
+ */
+export const DEFAULT_BOARD_MOVEMENT_THRESHOLD_MM = 0.5;
+
+/**
+ * Separate emergency pixel-space threshold (native video px) to catch sudden
+ * camera or board jumps (and as a fallback if baseline inverse homography is unavailable).
+ */
+export const DEFAULT_EMERGENCY_MOVEMENT_THRESHOLD_PX = 16;
+
+/** @deprecated Use DEFAULT_EMERGENCY_MOVEMENT_THRESHOLD_PX. */
+export const DEFAULT_BOARD_MOVEMENT_THRESHOLD_PX = DEFAULT_EMERGENCY_MOVEMENT_THRESHOLD_PX;
 
 /** Default maximum allowed board rotation shift (deg) before invalidating an active test. */
 export const DEFAULT_BOARD_ROTATION_THRESHOLD_DEG = 3.5;
@@ -149,8 +163,9 @@ export function snapshotHomographyDiagnostics(
 }
 
 /**
- * Capture a baseline marker pose from the four live board marker centers so we
- * can detect physical board/camera movement during a validation session.
+ * Capture a baseline marker pose — including the baseline inverse homography —
+ * from the four live board marker centers so movement can be evaluated directly
+ * in physical millimetres relative to the original board plane.
  */
 export function captureBoardPoseBaseline(
   markerCentersPx: Partial<Record<MarkerCornerId, Point2DPx>> | null | undefined,
@@ -159,13 +174,31 @@ export function captureBoardPoseBaseline(
 ): BoardPoseBaseline | null {
   if (!markerCentersPx) return null;
   const complete: Partial<Record<MarkerCornerId, Point2DPx>> = {};
+  const boardCoords: Partial<Record<MarkerCornerId, Point2DMm>> = {};
+  const invH = alignment.imageToBoard;
+  let allRecovered = Boolean(invH);
+
   for (const corner of CORNER_ORDER) {
     const pt = markerCentersPx[corner];
     if (!isFinitePoint(pt)) return null;
     complete[corner] = { x: pt.x, y: pt.y };
+
+    if (invH && allRecovered) {
+      const recovered = transformPoint(invH, pt);
+      if (isFinitePoint(recovered)) {
+        boardCoords[corner] = { xMm: recovered.x, yMm: recovered.y };
+      } else {
+        allRecovered = false;
+      }
+    }
   }
+
   return {
     markerCentersPx: complete as Record<MarkerCornerId, Point2DPx>,
+    imageToBoard: invH ? ([...invH] as BoardPoseBaseline['imageToBoard']) : null,
+    markerBoardMm: allRecovered
+      ? (boardCoords as Record<MarkerCornerId, Point2DMm>)
+      : null,
     mirrored: alignment.mirrored,
     boardRotationDeg: alignment.boardRotationDeg,
     capturedAt,
@@ -173,16 +206,70 @@ export function captureBoardPoseBaseline(
 }
 
 /**
- * Check whether the board or overhead camera moved significantly relative to the
- * baseline pose captured when validation started.
+ * Evaluate whether the board or overhead camera moved relative to the baseline
+ * pose captured when validation started.
+ *
+ * Uses the baseline inverse homography to measure marker displacement in physical
+ * millimetres (independent of camera distance/perspective), paired with:
+ *   - Mirroring flip check
+ *   - Board rotation threshold check
+ *   - Separate emergency pixel jump check
  */
 export function detectBoardMovement(
   baseline: BoardPoseBaseline,
   alignment: BoardAlignmentDiagnostics,
   markerCentersPx: Partial<Record<MarkerCornerId, Point2DPx>> | null | undefined,
-  movementThresholdPx: number = DEFAULT_BOARD_MOVEMENT_THRESHOLD_PX,
-  rotationThresholdDeg: number = DEFAULT_BOARD_ROTATION_THRESHOLD_DEG
-): { moved: boolean; reason: string | null; maxShiftPx: number } {
+  options?: {
+    movementThresholdMm?: number;
+    emergencyMovementThresholdPx?: number;
+    rotationThresholdDeg?: number;
+  }
+): BoardMovementCheckResult {
+  const physicalThresholdMm =
+    options?.movementThresholdMm ?? DEFAULT_BOARD_MOVEMENT_THRESHOLD_MM;
+  const emergencyPixelThresholdPx =
+    options?.emergencyMovementThresholdPx ?? DEFAULT_EMERGENCY_MOVEMENT_THRESHOLD_PX;
+  const rotationThresholdDeg =
+    options?.rotationThresholdDeg ?? DEFAULT_BOARD_ROTATION_THRESHOLD_DEG;
+
+  const perMarkerShiftMm: Partial<Record<MarkerCornerId, number>> = {};
+  let maxShiftPx = 0;
+  let maxShiftMm: number | null = null;
+  let rotationShiftDeg: number | null = null;
+
+  if (markerCentersPx) {
+    for (const corner of CORNER_ORDER) {
+      const prevPx = baseline.markerCentersPx[corner];
+      const currPx = markerCentersPx[corner];
+      if (!isFinitePoint(currPx)) continue;
+
+      const shiftPx = Math.hypot(currPx.x - prevPx.x, currPx.y - prevPx.y);
+      if (isFiniteNumber(shiftPx) && shiftPx > maxShiftPx) {
+        maxShiftPx = shiftPx;
+      }
+
+      if (baseline.imageToBoard && baseline.markerBoardMm) {
+        const prevMm = baseline.markerBoardMm[corner];
+        const currMm = transformPoint(baseline.imageToBoard, currPx);
+        if (isFinitePoint(currMm)) {
+          const shiftMm = Math.hypot(currMm.x - prevMm.xMm, currMm.y - prevMm.yMm);
+          if (isFiniteNumber(shiftMm)) {
+            perMarkerShiftMm[corner] = shiftMm;
+            maxShiftMm = maxShiftMm === null ? shiftMm : Math.max(maxShiftMm, shiftMm);
+          }
+        }
+      }
+    }
+  }
+
+  if (baseline.boardRotationDeg !== null && alignment.boardRotationDeg !== null) {
+    rotationShiftDeg = smallestAngleDiffDeg(
+      baseline.boardRotationDeg,
+      alignment.boardRotationDeg
+    );
+  }
+
+  // 1. Mirroring flip
   if (
     baseline.mirrored !== null &&
     alignment.mirrored !== null &&
@@ -190,47 +277,79 @@ export function detectBoardMovement(
   ) {
     return {
       moved: true,
+      trigger: 'mirror-changed',
       reason: 'Camera mirroring state changed during validation. Restart the test.',
-      maxShiftPx: Infinity,
+      maxShiftMm,
+      perMarkerShiftMm,
+      maxShiftPx,
+      rotationShiftDeg,
+      physicalThresholdMm,
+      emergencyPixelThresholdPx,
+      rotationThresholdDeg,
     };
   }
 
-  if (
-    baseline.boardRotationDeg !== null &&
-    alignment.boardRotationDeg !== null &&
-    smallestAngleDiffDeg(baseline.boardRotationDeg, alignment.boardRotationDeg) >
-      rotationThresholdDeg
-  ) {
-    const rotDiff = smallestAngleDiffDeg(
-      baseline.boardRotationDeg,
-      alignment.boardRotationDeg
-    );
+  // 2. Rotation shift
+  if (rotationShiftDeg !== null && rotationShiftDeg > rotationThresholdDeg) {
     return {
       moved: true,
-      reason: `Board rotated by ${rotDiff.toFixed(1)}° during validation. Restart the test so all nine targets share one pose.`,
-      maxShiftPx: Infinity,
+      trigger: 'rotation-deg',
+      reason: `Board rotated by ${rotationShiftDeg.toFixed(1)}° during validation (threshold ${rotationThresholdDeg.toFixed(1)}°). Restart the test so all nine targets share one pose.`,
+      maxShiftMm,
+      perMarkerShiftMm,
+      maxShiftPx,
+      rotationShiftDeg,
+      physicalThresholdMm,
+      emergencyPixelThresholdPx,
+      rotationThresholdDeg,
     };
   }
 
-  let maxShiftPx = 0;
-  if (markerCentersPx) {
-    for (const corner of CORNER_ORDER) {
-      const prev = baseline.markerCentersPx[corner];
-      const curr = markerCentersPx[corner];
-      if (!isFinitePoint(curr)) continue;
-      const shift = Math.hypot(curr.x - prev.x, curr.y - prev.y);
-      if (shift > maxShiftPx) maxShiftPx = shift;
-    }
-    if (maxShiftPx > movementThresholdPx) {
-      return {
-        moved: true,
-        reason: `Board or camera moved (${maxShiftPx.toFixed(1)} px marker shift). Restart the test to avoid mixing poses.`,
-        maxShiftPx,
-      };
-    }
+  // 3. Emergency pixel jump check (catches sudden camera/board jumps immediately)
+  if (maxShiftPx > emergencyPixelThresholdPx) {
+    const mmNote = maxShiftMm !== null ? ` (~${maxShiftMm.toFixed(2)} mm)` : '';
+    return {
+      moved: true,
+      trigger: 'emergency-px',
+      reason: `Sudden camera/board jump detected: ${maxShiftPx.toFixed(1)} px${mmNote} exceeded emergency ${emergencyPixelThresholdPx} px threshold. All measurements invalidated.`,
+      maxShiftMm,
+      perMarkerShiftMm,
+      maxShiftPx,
+      rotationShiftDeg,
+      physicalThresholdMm,
+      emergencyPixelThresholdPx,
+      rotationThresholdDeg,
+    };
   }
 
-  return { moved: false, reason: null, maxShiftPx };
+  // 4. Primary physical movement check in mm via baseline inverse homography
+  if (maxShiftMm !== null && maxShiftMm > physicalThresholdMm) {
+    return {
+      moved: true,
+      trigger: 'physical-mm',
+      reason: `Board or camera shifted by ${maxShiftMm.toFixed(2)} mm (${maxShiftPx.toFixed(1)} px), exceeding the provisional ${physicalThresholdMm.toFixed(2)} mm threshold. All measurements invalidated.`,
+      maxShiftMm,
+      perMarkerShiftMm,
+      maxShiftPx,
+      rotationShiftDeg,
+      physicalThresholdMm,
+      emergencyPixelThresholdPx,
+      rotationThresholdDeg,
+    };
+  }
+
+  return {
+    moved: false,
+    trigger: 'none',
+    reason: null,
+    maxShiftMm,
+    perMarkerShiftMm,
+    maxShiftPx,
+    rotationShiftDeg,
+    physicalThresholdMm,
+    emergencyPixelThresholdPx,
+    rotationThresholdDeg,
+  };
 }
 
 /**
@@ -611,6 +730,10 @@ export function createAlignmentValidationSession(
     pauseReason: null,
     invalidationReason: null,
     baselinePose: null,
+    lastMovementCheck: null,
+    peakMovementMm: null,
+    peakMovementPx: null,
+    invalidatedMeasurementCount: 0,
     latestHomographySnapshot: null,
     cameraResolution: options.cameraResolution ? { ...options.cameraResolution } : null,
     devicePixelRatio: options.devicePixelRatio ?? null,
@@ -620,8 +743,60 @@ export function createAlignmentValidationSession(
 }
 
 /**
+ * Update peak session movement values without losing earlier maxima.
+ */
+function mergePeakMovement(
+  session: AlignmentValidationSession,
+  check: BoardMovementCheckResult | null
+): { peakMovementMm: number | null; peakMovementPx: number | null } {
+  if (!check) {
+    return {
+      peakMovementMm: session.peakMovementMm,
+      peakMovementPx: session.peakMovementPx,
+    };
+  }
+  const peakMovementMm =
+    check.maxShiftMm !== null
+      ? session.peakMovementMm === null
+        ? check.maxShiftMm
+        : Math.max(session.peakMovementMm, check.maxShiftMm)
+      : session.peakMovementMm;
+  const peakMovementPx =
+    session.peakMovementPx === null
+      ? check.maxShiftPx
+      : Math.max(session.peakMovementPx, check.maxShiftPx);
+  return { peakMovementMm, peakMovementPx };
+}
+
+/**
+ * Invalidate a session after physical board/camera movement, clearing ALL
+ * existing measurements so pre-movement and post-movement poses can never mix.
+ */
+function invalidateSessionForMovement(
+  session: AlignmentValidationSession,
+  movement: BoardMovementCheckResult
+): AlignmentValidationSession {
+  const clearedCount = Object.keys(session.measurements).length;
+  const peaks = mergePeakMovement(session, movement);
+  return {
+    ...session,
+    status: 'invalidated-board-moved',
+    measurements: {},
+    activeTargetId: null,
+    completedAt: null,
+    pauseReason: null,
+    invalidationReason: movement.reason,
+    lastMovementCheck: movement,
+    peakMovementMm: peaks.peakMovementMm,
+    peakMovementPx: peaks.peakMovementPx,
+    invalidatedMeasurementCount: clearedCount,
+  };
+}
+
+/**
  * Update an active/paused validation session against the latest live tracking
- * and homography state. Pauses if tracking drops; invalidates if the board moved.
+ * and homography state. Pauses if tracking drops; invalidates ALL measurements
+ * if physical board movement exceeds the provisional threshold.
  */
 export function syncValidationSessionWithTracking(
   session: AlignmentValidationSession,
@@ -631,7 +806,14 @@ export function syncValidationSessionWithTracking(
     return session;
   }
 
-  const { alignment, markerCentersPx, movementThresholdPx, rotationThresholdDeg } = input;
+  const {
+    alignment,
+    markerCentersPx,
+    movementThresholdMm,
+    emergencyMovementThresholdPx,
+    movementThresholdPx,
+    rotationThresholdDeg,
+  } = input;
   const isStableReady = Boolean(
     alignment &&
       alignment.valid &&
@@ -640,7 +822,7 @@ export function syncValidationSessionWithTracking(
       alignment.imageToBoard
   );
 
-  // If completed, still keep session complete without erasing results
+  // If completed, preserve completed results without erasing them
   if (session.status === 'complete') {
     return session;
   }
@@ -661,24 +843,18 @@ export function syncValidationSessionWithTracking(
     };
   }
 
-  // Board movement check (only invalidate once a baseline pose has been locked with at least one measurement OR active capture)
+  // Board movement check against baseline inverse homography (in mm + emergency px + rotation + mirror)
+  let lastMovementCheck: BoardMovementCheckResult | null = session.lastMovementCheck;
   if (session.baselinePose) {
-    const movement = detectBoardMovement(
-      session.baselinePose,
-      alignment,
-      markerCentersPx,
-      movementThresholdPx,
-      rotationThresholdDeg
-    );
+    const movement = detectBoardMovement(session.baselinePose, alignment, markerCentersPx, {
+      movementThresholdMm,
+      emergencyMovementThresholdPx: emergencyMovementThresholdPx ?? movementThresholdPx,
+      rotationThresholdDeg,
+    });
     if (movement.moved) {
-      return {
-        ...session,
-        status: 'invalidated-board-moved',
-        pauseReason: null,
-        invalidationReason: movement.reason,
-        activeTargetId: null,
-      };
+      return invalidateSessionForMovement(session, movement);
     }
+    lastMovementCheck = movement;
   }
 
   const cameraResolution =
@@ -689,6 +865,7 @@ export function syncValidationSessionWithTracking(
   const snapshot = snapshotHomographyDiagnostics(alignment, alignment.computedAt);
   const baselinePose =
     session.baselinePose ?? captureBoardPoseBaseline(markerCentersPx, alignment);
+  const peaks = mergePeakMovement(session, lastMovementCheck);
 
   return {
     ...session,
@@ -696,6 +873,9 @@ export function syncValidationSessionWithTracking(
     pauseReason: null,
     cameraResolution,
     baselinePose,
+    lastMovementCheck,
+    peakMovementMm: peaks.peakMovementMm,
+    peakMovementPx: peaks.peakMovementPx,
     latestHomographySnapshot: snapshot,
   };
 }
@@ -717,6 +897,9 @@ export function recordValidationTap(
   options?: {
     allowRetake?: boolean;
     markerCentersPx?: Partial<Record<MarkerCornerId, Point2DPx>> | null;
+    movementThresholdMm?: number;
+    emergencyMovementThresholdPx?: number;
+    /** @deprecated Use emergencyMovementThresholdPx. */
     movementThresholdPx?: number;
     rotationThresholdDeg?: number;
     measuredAt?: string;
@@ -768,22 +951,16 @@ export function recordValidationTap(
     };
   }
 
+  let lastMovementCheck: BoardMovementCheckResult | null = session.lastMovementCheck;
   if (session.baselinePose) {
-    const movement = detectBoardMovement(
-      session.baselinePose,
-      alignment,
-      options?.markerCentersPx,
-      options?.movementThresholdPx,
-      options?.rotationThresholdDeg
-    );
+    const movement = detectBoardMovement(session.baselinePose, alignment, options?.markerCentersPx, {
+      movementThresholdMm: options?.movementThresholdMm,
+      emergencyMovementThresholdPx:
+        options?.emergencyMovementThresholdPx ?? options?.movementThresholdPx,
+      rotationThresholdDeg: options?.rotationThresholdDeg,
+    });
     if (movement.moved) {
-      const invalidated: AlignmentValidationSession = {
-        ...session,
-        status: 'invalidated-board-moved',
-        pauseReason: null,
-        invalidationReason: movement.reason,
-        activeTargetId: null,
-      };
+      const invalidated = invalidateSessionForMovement(session, movement);
       return {
         ok: false,
         errorCode: 'BOARD_MOVED',
@@ -791,6 +968,7 @@ export function recordValidationTap(
         session: invalidated,
       };
     }
+    lastMovementCheck = movement;
   }
 
   const existing = session.measurements[targetId];
@@ -830,6 +1008,7 @@ export function recordValidationTap(
   const nextActive = findNextUnmeasuredTarget(session.targets, nextMeasurements, targetId);
   const allComplete = nextActive === null;
   const nowIso = options?.measuredAt ?? new Date().toISOString();
+  const peaks = mergePeakMovement(session, lastMovementCheck);
 
   const updatedSession: AlignmentValidationSession = {
     ...session,
@@ -840,6 +1019,9 @@ export function recordValidationTap(
     baselinePose:
       session.baselinePose ??
       captureBoardPoseBaseline(options?.markerCentersPx, alignment, nowIso),
+    lastMovementCheck,
+    peakMovementMm: peaks.peakMovementMm,
+    peakMovementPx: peaks.peakMovementPx,
     latestHomographySnapshot: snapshotHomographyDiagnostics(alignment, nowIso),
     cameraResolution:
       alignment.frameWidth > 0 && alignment.frameHeight > 0
@@ -927,6 +1109,23 @@ export function buildAlignmentValidationReport(
       status: session.status,
       startedAt: session.startedAt,
       completedAt: session.completedAt,
+      invalidationReason: session.invalidationReason,
+      invalidatedMeasurementCount: session.invalidatedMeasurementCount,
+    },
+    movementDetection: {
+      method: 'baseline-inverse-homography-marker-displacement',
+      isProvisionalThreshold: true,
+      physicalThresholdMm:
+        session.lastMovementCheck?.physicalThresholdMm ?? DEFAULT_BOARD_MOVEMENT_THRESHOLD_MM,
+      emergencyPixelThresholdPx:
+        session.lastMovementCheck?.emergencyPixelThresholdPx ??
+        DEFAULT_EMERGENCY_MOVEMENT_THRESHOLD_PX,
+      rotationThresholdDeg:
+        session.lastMovementCheck?.rotationThresholdDeg ??
+        DEFAULT_BOARD_ROTATION_THRESHOLD_DEG,
+      peakMovementMm: session.peakMovementMm,
+      peakMovementPx: session.peakMovementPx,
+      lastCheck: session.lastMovementCheck,
       invalidationReason: session.invalidationReason,
     },
     measuredTargetAlignment: {

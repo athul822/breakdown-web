@@ -31,17 +31,21 @@ import {
   AlignmentValidationSession,
   BoardAlignmentDiagnostics,
   BoardDetectionResult,
+  DEFAULT_BOARD_MOVEMENT_THRESHOLD_MM,
+  DEFAULT_EMERGENCY_MOVEMENT_THRESHOLD_PX,
   DrawingSurfaceGeometry,
   MarkerCornerId,
   Matrix3x3,
   Point2DPx,
   buildAlignmentValidationReport,
+  captureBoardPoseBaseline,
   computeBoardAlignment,
   computeHomography,
   computeValidationStats,
   computeVideoDisplayRect,
   createAlignmentValidationSession,
   createRegistrationBoard,
+  detectBoardMovement,
   evaluateValidationTarget,
   generateCalibrationSheetPdfDocument,
   generateValidationTargets,
@@ -735,6 +739,294 @@ test('15. Calibration sheet PDF matches exact configured paper dimensions withou
     }
     assert.ok(pdf.printerLimitationNote && pdf.printerLimitationNote.length > 0);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Stage 2B.1.1.1 — Physical Board Movement Detection Tests
+// ---------------------------------------------------------------------------
+
+test('16. Movement check reports exact 0 mm on stationary pose and ignores realistic jitter below 0.5 mm', () => {
+  const board = makeBoard('A4', 'portrait');
+  const surface = board.referenceSurfaceMm;
+  // ~3.5 px/mm scale (typical A4 filling ~1050px tall in 1080p frame)
+  const H = buildPerspectiveHomography(board, [
+    { x: 450, y: 80 },
+    { x: 1500, y: 90 },
+    { x: 1560, y: 1020 },
+    { x: 390, y: 1010 },
+  ]);
+  const { alignment, markerCentersPx } = getAlignment(board, surface, H);
+
+  const baseline = captureBoardPoseBaseline(markerCentersPx, alignment, '2026-01-01T00:00:00.000Z');
+  assert.ok(baseline && baseline.imageToBoard && baseline.markerBoardMm);
+
+  // Zero movement
+  const zeroCheck = detectBoardMovement(baseline, alignment, markerCentersPx);
+  assert.equal(zeroCheck.moved, false);
+  assert.equal(zeroCheck.trigger, 'none');
+  assertClose(zeroCheck.maxShiftMm ?? -1, 0, 1e-6, 'zero shift mm');
+  assertClose(zeroCheck.maxShiftPx, 0, 1e-6, 'zero shift px');
+
+  // Realistic sub-pixel detection jitter (±0.4 px -> ~0.12 mm < 0.5 mm provisional threshold)
+  const jitterSamples = [
+    { TL: [0.3, -0.2], TR: [-0.4, 0.3], BR: [0.2, 0.4], BL: [-0.3, -0.3] },
+    { TL: [-0.5, 0.1], TR: [0.2, -0.4], BR: [-0.3, 0.2], BL: [0.4, 0.1] },
+    { TL: [0.1, 0.4], TR: [0.3, 0.2], BR: [-0.2, -0.5], BL: [0.2, -0.2] },
+  ] as const;
+
+  let session = createAlignmentValidationSession(
+    { boardId: board.boardId, drawingSurface: surface, paperSurfaceSource: 'project-calibration' },
+    true
+  );
+  session = syncValidationSessionWithTracking(session, { alignment, markerCentersPx });
+
+  for (const sample of jitterSamples) {
+    const jittered: Record<MarkerCornerId, Point2DPx> = {
+      TL: { x: markerCentersPx.TL.x + sample.TL[0], y: markerCentersPx.TL.y + sample.TL[1] },
+      TR: { x: markerCentersPx.TR.x + sample.TR[0], y: markerCentersPx.TR.y + sample.TR[1] },
+      BR: { x: markerCentersPx.BR.x + sample.BR[0], y: markerCentersPx.BR.y + sample.BR[1] },
+      BL: { x: markerCentersPx.BL.x + sample.BL[0], y: markerCentersPx.BL.y + sample.BL[1] },
+    };
+    session = syncValidationSessionWithTracking(session, {
+      alignment,
+      markerCentersPx: jittered,
+    });
+    assert.equal(session.status, 'active', 'realistic jitter must not invalidate session');
+    assert.ok(
+      (session.lastMovementCheck?.maxShiftMm ?? 99) < DEFAULT_BOARD_MOVEMENT_THRESHOLD_MM,
+      'jitter shift must stay below provisional 0.5 mm threshold'
+    );
+  }
+  assert.ok((session.peakMovementMm ?? 0) > 0);
+});
+
+test('17. Detects subtle physical movement (< 8 px!) exceeding 0.5 mm and clears all measurements', () => {
+  const board = makeBoard('A4', 'portrait');
+  const surface = board.referenceSurfaceMm;
+  // ~2.4 px/mm: a 1.0 mm shift is only ~2.4 px (old 8 px check missed this completely!)
+  const H = buildPerspectiveHomography(board, [
+    { x: 600, y: 120 },
+    { x: 1320, y: 120 },
+    { x: 1320, y: 980 },
+    { x: 600, y: 980 },
+  ]);
+  const { alignment, markerCentersPx } = getAlignment(board, surface, H);
+
+  let session = createAlignmentValidationSession(
+    { boardId: board.boardId, drawingSurface: surface, paperSurfaceSource: 'project-calibration' },
+    true
+  );
+  session = syncValidationSessionWithTracking(session, { alignment, markerCentersPx });
+
+  // Record two valid targets before the subtle bump
+  for (const idx of [0, 1]) {
+    const t = session.targets[idx];
+    const tap = transformPoint(H, { x: t.boardMm.xMm, y: t.boardMm.yMm })!;
+    const r = recordValidationTap(session, t.id, tap, alignment, { markerCentersPx });
+    assert.equal(r.ok, true);
+    session = r.session;
+  }
+  assert.equal(Object.keys(session.measurements).length, 2);
+
+  // Shift every marker physically by +1.0 mm in board X (only ~2.4 px!)
+  const shiftedCenters: Record<MarkerCornerId, Point2DPx> = { ...markerCentersPx };
+  for (const c of ['TL', 'TR', 'BR', 'BL'] as MarkerCornerId[]) {
+    const bm = board.markers.find((m) => m.corner === c)!;
+    shiftedCenters[c] = transformPoint(H, { x: bm.centerMm.xMm + 1.0, y: bm.centerMm.yMm })!;
+  }
+
+  const movedCheck = detectBoardMovement(session.baselinePose!, alignment, shiftedCenters);
+  assert.equal(movedCheck.moved, true);
+  assert.equal(movedCheck.trigger, 'physical-mm');
+  assert.ok(movedCheck.maxShiftPx < 8, 'test verifies sub-8px shift is now caught');
+  assertClose(movedCheck.maxShiftMm ?? -1, 1.0, 0.05, 'recovered shift mm');
+
+  session = syncValidationSessionWithTracking(session, {
+    alignment,
+    markerCentersPx: shiftedCenters,
+  });
+  assert.equal(session.status, 'invalidated-board-moved');
+  assert.equal(Object.keys(session.measurements).length, 0, 'all existing measurements must be cleared');
+  assert.equal(session.invalidatedMeasurementCount, 2);
+
+  // Verify exported JSON report includes movementDetection & invalidationReason
+  const report = buildAlignmentValidationReport(session, '2026-01-01T12:00:00.000Z');
+  assert.equal(report.movementDetection.isProvisionalThreshold, true);
+  assert.equal(report.movementDetection.physicalThresholdMm, DEFAULT_BOARD_MOVEMENT_THRESHOLD_MM);
+  assert.equal(report.movementDetection.lastCheck?.trigger, 'physical-mm');
+  assert.ok(report.movementDetection.invalidationReason);
+  assert.equal(report.session.invalidatedMeasurementCount, 2);
+});
+
+test('18. Produces consistent physical displacement (mm) across strong perspective tilt and camera heights', () => {
+  const board = makeBoard('A4', 'portrait');
+  const surface = board.referenceSurfaceMm;
+
+  const views = [
+    // Low camera (high px/mm)
+    {
+      label: 'low-height',
+      quad: [
+        { x: 240, y: 40 },
+        { x: 1680, y: 40 },
+        { x: 1680, y: 1040 },
+        { x: 240, y: 1040 },
+      ] as [Point2DPx, Point2DPx, Point2DPx, Point2DPx],
+    },
+    // High camera (low px/mm)
+    {
+      label: 'high-height',
+      quad: [
+        { x: 760, y: 280 },
+        { x: 1160, y: 280 },
+        { x: 1160, y: 800 },
+        { x: 760, y: 800 },
+      ] as [Point2DPx, Point2DPx, Point2DPx, Point2DPx],
+    },
+    // Strong perspective tilt (far top edge, close bottom edge)
+    {
+      label: 'strong-tilt',
+      quad: [
+        { x: 700, y: 120 },
+        { x: 1220, y: 120 },
+        { x: 1680, y: 980 },
+        { x: 240, y: 980 },
+      ] as [Point2DPx, Point2DPx, Point2DPx, Point2DPx],
+    },
+  ];
+
+  const pxShifts: number[] = [];
+  for (const v of views) {
+    const H = buildPerspectiveHomography(board, v.quad);
+    const { alignment, markerCentersPx } = getAlignment(board, surface, H);
+    const baseline = captureBoardPoseBaseline(markerCentersPx, alignment)!;
+
+    // Shift physical TL marker by exact (0.6 mm, 0.8 mm) -> exact 1.0 mm Euclidean shift
+    const tlMarker = board.markers.find((m) => m.corner === 'TL')!;
+    const shiftedTlPx = transformPoint(H, {
+      x: tlMarker.centerMm.xMm + 0.6,
+      y: tlMarker.centerMm.yMm + 0.8,
+    })!;
+    const movedCenters: Record<MarkerCornerId, Point2DPx> = {
+      ...markerCentersPx,
+      TL: shiftedTlPx,
+    };
+
+    const res = detectBoardMovement(baseline, alignment, movedCenters);
+    assert.equal(res.moved, true, v.label);
+    assert.equal(res.trigger, 'physical-mm', v.label);
+    assertClose(res.perMarkerShiftMm.TL ?? -1, 1.0, 0.01, `${v.label} TL mm shift`);
+    pxShifts.push(res.maxShiftPx);
+  }
+  // Confirm pixel shifts varied strongly across camera heights while mm stayed exact!
+  assert.ok(pxShifts[0] > pxShifts[1] * 2, `Expected low-height px (${pxShifts[0]}) > 2x high-height px (${pxShifts[1]})`);
+});
+
+test('19. Preserves rotation, mirroring change, and separate emergency pixel jump checks', () => {
+  const board = makeBoard('A4', 'portrait');
+  const surface = board.referenceSurfaceMm;
+  const H = buildPerspectiveHomography(board, [
+    { x: 460, y: 120 },
+    { x: 1460, y: 120 },
+    { x: 1460, y: 960 },
+    { x: 460, y: 960 },
+  ]);
+  const { alignment, markerCentersPx } = getAlignment(board, surface, H, { mirrored: false });
+  const baseline = captureBoardPoseBaseline(markerCentersPx, alignment)!;
+
+  // Mirroring flip
+  const mirrorCheck = detectBoardMovement(
+    baseline,
+    { ...alignment, mirrored: true },
+    markerCentersPx
+  );
+  assert.equal(mirrorCheck.moved, true);
+  assert.equal(mirrorCheck.trigger, 'mirror-changed');
+
+  // Board rotation change (>3.5°)
+  const rotCheck = detectBoardMovement(
+    baseline,
+    { ...alignment, boardRotationDeg: (alignment.boardRotationDeg ?? 0) + 6 },
+    markerCentersPx
+  );
+  assert.equal(rotCheck.moved, true);
+  assert.equal(rotCheck.trigger, 'rotation-deg');
+
+  // Emergency pixel jump check triggers even if physical threshold is raised very high
+  const jumpedCenters: Record<MarkerCornerId, Point2DPx> = {
+    ...markerCentersPx,
+    BR: {
+      x: markerCentersPx.BR.x + DEFAULT_EMERGENCY_MOVEMENT_THRESHOLD_PX + 5,
+      y: markerCentersPx.BR.y,
+    },
+  };
+  const jumpCheck = detectBoardMovement(baseline, alignment, jumpedCenters, {
+    movementThresholdMm: 999,
+    emergencyMovementThresholdPx: DEFAULT_EMERGENCY_MOVEMENT_THRESHOLD_PX,
+  });
+  assert.equal(jumpCheck.moved, true);
+  assert.equal(jumpCheck.trigger, 'emergency-px');
+});
+
+test('20. Invalidates all measurements if board moves during an explicit retake or tracking dropout', () => {
+  const board = makeBoard('A4', 'portrait');
+  const surface = board.referenceSurfaceMm;
+  const H = buildPerspectiveHomography(board, [
+    { x: 450, y: 100 },
+    { x: 1450, y: 100 },
+    { x: 1450, y: 980 },
+    { x: 450, y: 980 },
+  ]);
+  const stable = getAlignment(board, surface, H, { isStable: true, frameStatus: 'four-detected' });
+  const lost = getAlignment(board, surface, H, { isStable: false, frameStatus: 'three-of-four' });
+
+  let session = createAlignmentValidationSession(
+    { boardId: board.boardId, drawingSurface: surface, paperSurfaceSource: 'project-calibration' },
+    true
+  );
+  session = syncValidationSessionWithTracking(session, {
+    alignment: stable.alignment,
+    markerCentersPx: stable.markerCentersPx,
+  });
+
+  // Record TL
+  const tl = session.targets[0];
+  const tlTap = transformPoint(H, { x: tl.boardMm.xMm, y: tl.boardMm.yMm })!;
+  const r1 = recordValidationTap(session, 'TL', tlTap, stable.alignment, {
+    markerCentersPx: stable.markerCentersPx,
+  });
+  assert.equal(r1.ok, true);
+  session = r1.session;
+
+  // Pause via tracking dropout, then recover in same pose -> stays active & keeps TL
+  session = syncValidationSessionWithTracking(session, {
+    alignment: lost.alignment,
+    markerCentersPx: lost.markerCentersPx,
+  });
+  assert.equal(session.status, 'paused-tracking-lost');
+  session = syncValidationSessionWithTracking(session, {
+    alignment: stable.alignment,
+    markerCentersPx: stable.markerCentersPx,
+  });
+  assert.equal(session.status, 'active');
+  assert.equal(Object.keys(session.measurements).length, 1);
+
+  // Select TL for retake, then board shifts by 1.2 mm before the retake tap lands
+  session = selectValidationTarget(session, 'TL', false);
+  const shiftedCenters: Record<MarkerCornerId, Point2DPx> = { ...stable.markerCentersPx };
+  for (const c of ['TL', 'TR', 'BR', 'BL'] as MarkerCornerId[]) {
+    const bm = board.markers.find((m) => m.corner === c)!;
+    shiftedCenters[c] = transformPoint(H, { x: bm.centerMm.xMm, y: bm.centerMm.yMm + 1.2 })!;
+  }
+  const retakeFail = recordValidationTap(session, 'TL', tlTap, stable.alignment, {
+    allowRetake: true,
+    markerCentersPx: shiftedCenters,
+  });
+  assert.equal(retakeFail.ok, false);
+  if (!retakeFail.ok) assert.equal(retakeFail.errorCode, 'BOARD_MOVED');
+  assert.equal(retakeFail.session.status, 'invalidated-board-moved');
+  assert.equal(Object.keys(retakeFail.session.measurements).length, 0);
+  assert.equal(retakeFail.session.invalidatedMeasurementCount, 1);
 });
 
 console.log(`\nTotal Stage 2B.1.1 passed: ${passed}`);
