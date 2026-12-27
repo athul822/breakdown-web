@@ -6,8 +6,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Layers, Palette as PaletteIcon, HelpCircle, Sliders, Image as ImageIcon, Sparkles, LogIn, LogOut, Cloud, CloudOff, User as UserIcon, FolderOpen, Save, Camera } from 'lucide-react';
 import Upload from '../components/Upload';
-import Toolbar, { StudioMode } from '../components/Toolbar';
+import Toolbar, { StudioMode, ExportResolution } from '../components/Toolbar';
 import LayerViewer from '../components/LayerViewer';
+import MobileStudioEditor from '../components/MobileStudioEditor';
 import Palette from '../components/Palette';
 import Coach from '../components/Coach';
 import PaletteManager from '../components/PaletteManager';
@@ -15,9 +16,32 @@ import ProjectManager from '../components/ProjectManager';
 import TraceMode, { TraceSetup } from '../components/TraceMode';
 import { BreakdownProject } from '../types/project';
 
-import { loadImage, resizeImageToCanvas, RGB, LAB, rgbToLab, hexToRgb, labToRgb, rgbToHex } from '../utils/image';
-import { samplePixels, kMeansClustering, applyKMeansToCanvas, renderHighResBreakdownCanvas } from '../utils/kmeans';
-import { generateSobelOutline, generateValueBreakdown } from '../utils/edge';
+import { loadImage, resizeImageToCanvas, compressBase64Image, LAB, rgbToLab, hexToRgb, labToRgb, rgbToHex } from '../utils/image';
+import { renderHighResBreakdownCanvas } from '../utils/kmeans';
+import { generateSobelOutline } from '../utils/edge';
+import {
+  applyEdgePreservingSmoothing,
+  sampleWeightedPixels,
+  kMeansClusteringWeighted,
+  computeColorLabelMap,
+  computeValueLabelMap,
+  refineLabelMap,
+} from '../utils/posterize';
+import {
+  VectorBreakdown,
+  traceLabelMapToVectorLayers,
+  buildLayeredSvgString,
+  buildSingleLayerSvgDataUrl,
+  computeScaledDimensions,
+  renderSvgToCanvas,
+} from '../utils/vectorize';
+import {
+  AIPosterizeGuidance,
+  DEFAULT_POSTERIZE_SETTINGS,
+  POSTERIZE_PRESETS,
+  PosterizePresetId,
+  PosterizeSettings,
+} from '../types/posterize';
 import { UnifiedPalette } from '../types/palette';
 import { User, onAuthStateChanged } from 'firebase/auth';
 import {
@@ -54,10 +78,25 @@ const DEMO_REFERENCES = [
 export default function Home() {
   const [originalImage, setOriginalImage] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 1023px)').matches : false
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    setIsMobile(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
   
   // Customization controls state
   const [mode, setMode] = useState<StudioMode>('color');
   const [layersCount, setLayersCount] = useState<number>(8);
+  const [posterizeSettings, setPosterizeSettings] = useState<PosterizeSettings>(DEFAULT_POSTERIZE_SETTINGS);
+  const [aiGuidance, setAiGuidance] = useState<AIPosterizeGuidance | null>(null);
+  const [isAiAnalyzing, setIsAiAnalyzing] = useState<boolean>(false);
+  const [aiError, setAiError] = useState<string | null>(null);
   const [showOutline, setShowOutline] = useState<boolean>(false);
   const [outlineOpacity, setOutlineOpacity] = useState<number>(0.6);
   const [outlineThreshold, setOutlineThreshold] = useState<number>(40);
@@ -290,16 +329,28 @@ export default function Home() {
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [imageDimensions, setImageDimensions] = useState<{ width: number; height: number } | null>(null);
 
-  // Hidden original image ref for canvas pipeline
-  const activeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  // Vectorized solid-color layers (infinitely zoomable SVG paths) & export settings
+  const [colorVectorData, setColorVectorData] = useState<VectorBreakdown | null>(null);
+  const [valueVectorData, setValueVectorData] = useState<VectorBreakdown | null>(null);
+  const [exportResolution, setExportResolution] = useState<ExportResolution>('original');
+  const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
-  // 1. Run K-Means and initial value breakdown when image or count changes (Analysis Phase)
+  // Hidden working canvases for multi-stage CV pipeline
+  const activeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const smoothedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [rawCanvasVersion, setRawCanvasVersion] = useState<number>(0);
+  const [smoothedVersion, setSmoothedVersion] = useState<number>(0);
+
+  // Stage 1A: Load image into working canvas when originalImage changes
   useEffect(() => {
     if (!originalImage) return;
 
     let isSubscribed = true;
+    setAiGuidance(null);
+    setAiError(null);
 
-    const runAnalysis = async () => {
+    const loadWorkingCanvas = async () => {
       setIsProcessing(true);
       try {
         const img = await loadImage(originalImage);
@@ -307,78 +358,299 @@ export default function Home() {
 
         setImageDimensions({ width: img.naturalWidth, height: img.naturalHeight });
 
-        // Resize to 500px maximum dimension for ultra-fast, responsive processing
-        const canvas = resizeImageToCanvas(img, 500);
+        // Resize to 600px maximum dimension for fast, crisp painterly filtering
+        const canvas = resizeImageToCanvas(img, 600);
         activeCanvasRef.current = canvas;
-
-        // Generate Sobel outline trace contour on-the-fly
-        const outlineDataUrl = generateSobelOutline(canvas, outlineThreshold);
-        if (isSubscribed) {
-          setOutlineUrl(outlineDataUrl);
-        }
-
-        // Generate raw value layers
-        const valueResult = generateValueBreakdown(canvas, layersCount);
-        const valCentroids: LAB[] = valueResult.masks.map((m) => rgbToLab({ r: m.grayValue, g: m.grayValue, b: m.grayValue }));
-        const initialValueHexes = valCentroids.map((c) => rgbToHex(labToRgb(c)));
-
-        // Run K-Means clustering (in LAB color space)
-        const samples = samplePixels(canvas, 3000);
-        const centroids = kMeansClustering(samples, layersCount, 15);
-        const initialColorHexes = centroids.map((c) => rgbToHex(labToRgb(c)));
-
-        if (isSubscribed) {
-          setRawColorCentroids(centroids);
-          setRawValueCentroids(valCentroids);
-
-          setDefaultColorHexes(initialColorHexes);
-          setColorOverrides(initialColorHexes);
-
-          setDefaultValueHexes(initialValueHexes);
-          setValueOverrides(initialValueHexes);
-        }
+        setRawCanvasVersion((v) => v + 1);
       } catch (error) {
-        console.error('Processing analysis failed:', error);
-      } finally {
-        if (isSubscribed) {
-          setIsProcessing(false);
-        }
+        console.error('Failed to load reference image:', error);
+        if (isSubscribed) setIsProcessing(false);
       }
     };
 
-    runAnalysis();
+    loadWorkingCanvas();
 
     return () => {
       isSubscribed = false;
     };
-  }, [originalImage, layersCount, outlineThreshold]);
+  }, [originalImage]);
 
-  // 2. Re-render display canvas and masks instantly whenever overrides or raw values change (Rendering Phase)
+  // Stage 1B: Regenerate Sobel outline trace whenever working canvas or threshold changes
   useEffect(() => {
-    if (!originalImage || !activeCanvasRef.current) return;
+    if (!activeCanvasRef.current || rawCanvasVersion === 0) return;
+    try {
+      const outlineDataUrl = generateSobelOutline(activeCanvasRef.current, outlineThreshold);
+      setOutlineUrl(outlineDataUrl);
+    } catch (err) {
+      console.error('Failed to generate Sobel outline:', err);
+    }
+  }, [rawCanvasVersion, outlineThreshold]);
+
+  // Stage 1C: Apply edge-preserving Bilateral / Kuwahara smoothing when working canvas or smoothing changes
+  useEffect(() => {
+    if (!activeCanvasRef.current || rawCanvasVersion === 0) return;
+    try {
+      const smoothed = applyEdgePreservingSmoothing(
+        activeCanvasRef.current,
+        posterizeSettings.smoothing
+      );
+      smoothedCanvasRef.current = smoothed;
+      setSmoothedVersion((v) => v + 1);
+    } catch (err) {
+      console.error('Failed to apply edge-preserving smoothing:', err);
+    }
+  }, [rawCanvasVersion, posterizeSettings.smoothing]);
+
+  // Stage 2: Run weighted & AI-seeded K-Means clustering when smoothed canvas, layer count, accentBoost, or AI guidance changes
+  useEffect(() => {
+    if (!smoothedCanvasRef.current || smoothedVersion === 0) return;
+
+    setIsProcessing(true);
+    try {
+      const canvas = smoothedCanvasRef.current;
+
+      // Value levels centroids (dark -> light)
+      const valCentroids: LAB[] = Array.from({ length: layersCount }, (_, idx) => {
+        const grayValue = Math.round((idx / Math.max(1, layersCount - 1)) * 255);
+        return rgbToLab({ r: grayValue, g: grayValue, b: grayValue });
+      });
+      const initialValueHexes = valCentroids.map((c) => rgbToHex(labToRgb(c)));
+
+      // Weighted chromaticity + focal LAB clustering
+      const samples = sampleWeightedPixels(
+        canvas,
+        4500,
+        posterizeSettings.accentBoost,
+        aiGuidance
+      );
+      const centroids = kMeansClusteringWeighted(samples, layersCount, 16, aiGuidance);
+      const initialColorHexes = centroids.map((c) => rgbToHex(labToRgb(c)));
+
+      setRawColorCentroids(centroids);
+      setRawValueCentroids(valCentroids);
+
+      setDefaultColorHexes(initialColorHexes);
+      setColorOverrides(initialColorHexes);
+
+      setDefaultValueHexes(initialValueHexes);
+      setValueOverrides(initialValueHexes);
+    } catch (error) {
+      console.error('Processing clustering failed:', error);
+    } finally {
+      setIsProcessing(false);
+    }
+  }, [smoothedVersion, layersCount, posterizeSettings.accentBoost, aiGuidance]);
+
+  // Stage 3A: Refine label maps (speckle cleanup) and trace crisp, watertight SVG vector paths
+  useEffect(() => {
+    if (!originalImage || !smoothedCanvasRef.current || smoothedVersion === 0) return;
     if (rawColorCentroids.length === 0 || rawValueCentroids.length === 0) return;
-    if (colorOverrides.length === 0 || valueOverrides.length === 0) return;
 
     try {
-      const canvas = activeCanvasRef.current;
+      const canvas = smoothedCanvasRef.current;
+      const w = canvas.width;
+      const h = canvas.height;
 
-      // Render custom color mode
-      const colorOverrideRgb = colorOverrides.map(hexToRgb);
-      const kMeansResult = applyKMeansToCanvas(canvas, rawColorCentroids, colorOverrideRgb);
-      setClusteredCanvasUrl(kMeansResult.canvas.toDataURL('image/png'));
+      // Color mode: compute labels -> merge tiny speckles -> trace smooth vector SVG layers
+      const rawColorLabels = computeColorLabelMap(canvas, rawColorCentroids);
+      const cleanedColorLabels = refineLabelMap(
+        rawColorLabels,
+        w,
+        h,
+        rawColorCentroids.length,
+        posterizeSettings.minRegionSize,
+        posterizeSettings.edgeSoftness
+      );
+      const tracedColor = traceLabelMapToVectorLayers(
+        cleanedColorLabels,
+        w,
+        h,
+        rawColorCentroids.length,
+        posterizeSettings.edgeSoftness
+      );
+      setColorVectorData(tracedColor);
       setColorCentroids(rawColorCentroids);
-      setColorMasks(kMeansResult.masks);
 
-      // Render custom value mode
-      const valueOverrideRgb = valueOverrides.map(hexToRgb);
-      const valueResult = generateValueBreakdown(canvas, layersCount, valueOverrideRgb);
-      setValueCanvasUrl(valueResult.canvas.toDataURL('image/png'));
+      // Value mode: compute labels -> merge tiny speckles -> trace smooth vector SVG layers
+      const rawValueLabels = computeValueLabelMap(canvas, layersCount);
+      const cleanedValueLabels = refineLabelMap(
+        rawValueLabels,
+        w,
+        h,
+        layersCount,
+        posterizeSettings.minRegionSize,
+        posterizeSettings.edgeSoftness
+      );
+      const tracedValue = traceLabelMapToVectorLayers(
+        cleanedValueLabels,
+        w,
+        h,
+        layersCount,
+        posterizeSettings.edgeSoftness
+      );
+      setValueVectorData(tracedValue);
       setValueCentroids(rawValueCentroids);
-      setValueMasks(valueResult.masks);
     } catch (err) {
-      console.error('Failed to regenerate layer preview overrides:', err);
+      console.error('Failed to trace vector layers:', err);
     }
-  }, [colorOverrides, valueOverrides, rawColorCentroids, rawValueCentroids, originalImage, layersCount]);
+  }, [
+    smoothedVersion,
+    rawColorCentroids,
+    rawValueCentroids,
+    originalImage,
+    layersCount,
+    posterizeSettings.minRegionSize,
+    posterizeSettings.edgeSoftness,
+  ]);
+
+  // Stage 3B: Map active palette hex colors onto traced vector layers instantly (no re-tracing!)
+  useEffect(() => {
+    if (colorVectorData && colorOverrides.length === colorVectorData.layers.length) {
+      const fullSvg = buildLayeredSvgString({
+        vectorData: colorVectorData,
+        paletteHexes: colorOverrides,
+        filterMode: 'all',
+        includeSeamSeal: true,
+      });
+      setClusteredCanvasUrl(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(fullSvg)}`);
+      setColorMasks(
+        colorVectorData.layers.map((layer) => ({
+          centroidIdx: layer.idx,
+          maskDataUrl: buildSingleLayerSvgDataUrl(
+            colorVectorData,
+            layer.idx,
+            colorOverrides[layer.idx] || '#000000'
+          ),
+          pixelCount: layer.pixelCount,
+        }))
+      );
+    }
+  }, [colorVectorData, colorOverrides]);
+
+  useEffect(() => {
+    if (valueVectorData && valueOverrides.length === valueVectorData.layers.length) {
+      const fullSvg = buildLayeredSvgString({
+        vectorData: valueVectorData,
+        paletteHexes: valueOverrides,
+        filterMode: 'all',
+        includeSeamSeal: true,
+      });
+      setValueCanvasUrl(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(fullSvg)}`);
+      setValueMasks(
+        valueVectorData.layers.map((layer) => ({
+          levelIdx: layer.idx,
+          maskDataUrl: buildSingleLayerSvgDataUrl(
+            valueVectorData,
+            layer.idx,
+            valueOverrides[layer.idx] || '#000000'
+          ),
+          pixelCount: layer.pixelCount,
+          grayValue: Math.round((layer.idx / Math.max(1, layersCount - 1)) * 255),
+        }))
+      );
+    }
+  }, [valueVectorData, valueOverrides, layersCount]);
+
+  // Call Gemini 4 Hydrogen for AI focal & accent guidance
+  const handleRunAiPosterizeGuide = async () => {
+    setIsAiAnalyzing(true);
+    setAiError(null);
+
+    try {
+      let compactDataUrl = '';
+
+      if (activeCanvasRef.current && activeCanvasRef.current.width > 0 && activeCanvasRef.current.height > 0) {
+        try {
+          compactDataUrl = activeCanvasRef.current.toDataURL('image/jpeg', 0.85);
+        } catch {
+          compactDataUrl = '';
+        }
+      }
+
+      if (!compactDataUrl && originalImage) {
+        if (originalImage.startsWith('data:image/')) {
+          compactDataUrl = await compressBase64Image(originalImage, 600);
+        } else {
+          const img = await loadImage(originalImage);
+          const canvas = resizeImageToCanvas(img, 600);
+          compactDataUrl = canvas.toDataURL('image/jpeg', 0.85);
+        }
+      }
+
+      if (!compactDataUrl || !compactDataUrl.startsWith('data:image/')) {
+        throw new Error('Reference image is still loading or cannot be read. Please re-upload and try again.');
+      }
+
+      const res = await fetch('/api/posterize-guide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image: compactDataUrl,
+          layersCount,
+          mode,
+        }),
+      });
+
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+
+      if (!res.ok) {
+        const errorMsg =
+          data?.error ||
+          (res.status === 413
+            ? 'Image payload is too large for AI analysis.'
+            : `AI Smart Posterize Guide failed (HTTP ${res.status}).`);
+        throw new Error(errorMsg);
+      }
+
+      if (!data || typeof data !== 'object') {
+        throw new Error('Unexpected response from AI analysis server. Please try again.');
+      }
+
+      const validPreset: Exclude<PosterizePresetId, 'custom'> =
+        typeof data.recommendedPreset === 'string' && data.recommendedPreset in POSTERIZE_PRESETS
+          ? (data.recommendedPreset as Exclude<PosterizePresetId, 'custom'>)
+          : 'clean';
+
+      const clampPct = (val: unknown, fallback: number) => {
+        const n = Number(val);
+        return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : fallback;
+      };
+
+      const guidance: AIPosterizeGuidance = {
+        recommendedPreset: validPreset,
+        smoothing: clampPct(data.smoothing, POSTERIZE_PRESETS[validPreset].settings.smoothing),
+        minRegionSize: clampPct(data.minRegionSize, POSTERIZE_PRESETS[validPreset].settings.minRegionSize),
+        accentBoost: clampPct(data.accentBoost, POSTERIZE_PRESETS[validPreset].settings.accentBoost),
+        edgeSoftness: clampPct(data.edgeSoftness, POSTERIZE_PRESETS[validPreset].settings.edgeSoftness),
+        focalRegions: Array.isArray(data.focalRegions) ? data.focalRegions : [],
+        keyAccentColors: Array.isArray(data.keyAccentColors) ? data.keyAccentColors : [],
+        artisticNote:
+          typeof data.artisticNote === 'string' && data.artisticNote.trim()
+            ? data.artisticNote
+            : 'Balanced shape simplification and accent preservation applied.',
+      };
+
+      setAiGuidance(guidance);
+      setPosterizeSettings({
+        preset: guidance.recommendedPreset,
+        smoothing: guidance.smoothing,
+        minRegionSize: guidance.minRegionSize,
+        accentBoost: guidance.accentBoost,
+        edgeSoftness: guidance.edgeSoftness,
+      });
+    } catch (err: any) {
+      console.error('AI Posterize Guide error:', err);
+      setAiError(err?.message || 'Unable to run AI Smart Posterize Guide.');
+    } finally {
+      setIsAiAnalyzing(false);
+    }
+  };
 
   // Handle individual layer override coloring
   const handleChangeOverrideColor = (index: number, hex: string) => {
@@ -444,21 +716,110 @@ export default function Home() {
     setActiveProject(null);
   };
 
-  // Trigger high-quality composition download based on the active preview settings
-  const handleDownloadCurrent = async () => {
-    const triggerBlobDownload = (blob: Blob, filename: string) => {
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  };
+
+  // Helper to resolve export filename suffix and layer filter state from active preview
+  const getExportViewMeta = () => {
+    const resolvedViewType =
+      activeTraceSetup?.viewType ||
+      (activeTraceSetup?.imageUrls?.[0] === originalImage ? 'original' : 'breakdown');
+    const hasOutline = Boolean(activeTraceSetup?.showOutline && activeTraceSetup?.outlineUrl);
+    const hasGrid = Boolean(activeTraceSetup?.grid && activeTraceSetup.grid.showGrid);
+    const layerState = activeTraceSetup?.layers;
+    const activeVec = mode === 'color' ? colorVectorData : valueVectorData;
+    const totalLayers = activeVec?.layers.length || layerState?.masks.length || layersCount;
+
+    let filterMode: 'all' | 'solo' | 'buildup' = 'all';
+    let visibleCount = totalLayers;
+    let labelType = 'posterized';
+
+    if (resolvedViewType === 'original') {
+      labelType = 'original';
+    } else if (resolvedViewType === 'layers' && layerState) {
+      if (layerState.isSoloMode && layerState.activeIndex !== null) {
+        filterMode = 'solo';
+        labelType = `layer-${layerState.activeIndex + 1}-solo`;
+      } else {
+        filterMode = 'buildup';
+        visibleCount = Math.max(1, Math.round((layerState.timelineProgress / 100) * totalLayers));
+        labelType = `layers-buildup`;
+      }
+    }
+
+    return {
+      resolvedViewType,
+      hasOutline,
+      hasGrid,
+      layerState,
+      filterMode,
+      visibleCount,
+      labelType,
+      hasGridStr: hasGrid ? '-grid' : '',
+      hasOutlineStr: hasOutline ? '-outline' : '',
     };
+  };
+
+  // Download infinitely zoomable, cleanly grouped layered Vector SVG
+  const handleDownloadSvg = () => {
+    setExportError(null);
+    const activeVec = mode === 'color' ? colorVectorData : valueVectorData;
+    const activeHexes = mode === 'color' ? colorOverrides : valueOverrides;
+    if (!activeVec || activeHexes.length === 0) {
+      setExportError('Vector layers are still preparing. Please try again in a moment.');
+      return;
+    }
+
+    try {
+      const meta = getExportViewMeta();
+      const targetDims =
+        exportResolution === '8k' && imageDimensions
+          ? computeScaledDimensions(imageDimensions.width, imageDimensions.height, 7680)
+          : exportResolution === '4k' && imageDimensions
+            ? computeScaledDimensions(imageDimensions.width, imageDimensions.height, 3840)
+            : imageDimensions || { width: activeVec.width, height: activeVec.height };
+
+      const svgString = buildLayeredSvgString({
+        vectorData: activeVec,
+        paletteHexes: activeHexes,
+        outputWidth: targetDims.width,
+        outputHeight: targetDims.height,
+        filterMode: meta.resolvedViewType === 'original' ? 'all' : meta.filterMode,
+        activeIndex: meta.layerState?.activeIndex ?? null,
+        visibleCount: meta.visibleCount,
+        includeSeamSeal: meta.filterMode !== 'solo',
+        outlineOverlay:
+          meta.hasOutline && activeTraceSetup?.outlineUrl
+            ? {
+                dataUrl: activeTraceSetup.outlineUrl,
+                opacity: activeTraceSetup.outlineOpacity ?? 0.6,
+              }
+            : null,
+        grid: meta.hasGrid ? activeTraceSetup?.grid || null : null,
+      });
+
+      const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+      const filename = `paint-breakdown-${mode}-${meta.labelType}${meta.hasGridStr}${meta.hasOutlineStr}-vector.svg`;
+      triggerBlobDownload(blob, filename);
+    } catch (err: any) {
+      console.error('Failed to export vector SVG:', err);
+      setExportError(err?.message || 'Unable to generate Vector SVG.');
+    }
+  };
+
+  // Trigger high-quality composition download based on the active preview settings & resolution (Original / 4K / 8K)
+  const handleDownloadCurrent = async () => {
+    setExportError(null);
 
     if (!activeTraceSetup) {
-      // Fallback to basic download if setup metadata is not ready
       const activeMaskUrl =
         mode === 'color'
           ? activeIndex !== null && colorMasks[activeIndex]
@@ -472,22 +833,20 @@ export default function Home() {
 
       const link = document.createElement('a');
       link.href = activeMaskUrl;
-      link.download = `paint-breakdown-${mode}-layer-${activeIndex !== null ? activeIndex + 1 : 'all'}.png`;
+      link.download = `paint-breakdown-${mode}-layer-${activeIndex !== null ? activeIndex + 1 : 'all'}.svg`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
       return;
     }
 
+    setIsExporting(true);
     try {
-      const resolvedViewType =
-        activeTraceSetup.viewType ||
-        (activeTraceSetup.imageUrls?.[0] === originalImage ? 'original' : 'breakdown');
-      const hasOutline = Boolean(activeTraceSetup.showOutline && activeTraceSetup.outlineUrl);
-      const hasGrid = Boolean(activeTraceSetup.grid && activeTraceSetup.grid.showGrid);
+      const meta = getExportViewMeta();
+      const { resolvedViewType, hasOutline, hasGrid, layerState, filterMode, visibleCount, labelType, hasGridStr, hasOutlineStr } = meta;
 
-      // If viewing the original image with no overlays, download the exact uploaded file untouched
-      if (resolvedViewType === 'original' && !hasOutline && !hasGrid && originalImage) {
+      // If viewing the original image at Original resolution with no overlays, download the exact uploaded file untouched
+      if (resolvedViewType === 'original' && exportResolution === 'original' && !hasOutline && !hasGrid && originalImage) {
         const res = await fetch(originalImage);
         const blob = await res.blob();
         const mime = blob.type || 'image/png';
@@ -496,46 +855,75 @@ export default function Home() {
         return;
       }
 
-      // 1. Determine target output dimensions (original image resolution to avoid losing quality)
-      const origImg = originalImage ? await loadImage(originalImage) : null;
-      const targetWidth = origImg?.naturalWidth || imageDimensions?.width || 1000;
-      const targetHeight = origImg?.naturalHeight || imageDimensions?.height || 1000;
+      // 1. Determine target output dimensions (Original, 4K long-edge 3840, or 8K long-edge 7680)
+      const origImg = originalImage && resolvedViewType === 'original' ? await loadImage(originalImage) : null;
+      const baseWidth = origImg?.naturalWidth || imageDimensions?.width || colorVectorData?.width || 1000;
+      const baseHeight = origImg?.naturalHeight || imageDimensions?.height || colorVectorData?.height || 1000;
 
-      // Create an offline high-quality canvas at exact original resolution
+      const { width: targetWidth, height: targetHeight } =
+        exportResolution === '8k'
+          ? computeScaledDimensions(baseWidth, baseHeight, 7680)
+          : exportResolution === '4k'
+            ? computeScaledDimensions(baseWidth, baseHeight, 3840)
+            : { width: baseWidth, height: baseHeight };
+
+      const activeVec = mode === 'color' ? colorVectorData : valueVectorData;
+      const activeHexes = mode === 'color' ? colorOverrides : valueOverrides;
+      const resTag = exportResolution === 'original' ? 'highres' : exportResolution;
+      const filename = `paint-breakdown-${labelType}${hasGridStr}${hasOutlineStr}-${resTag}.png`;
+
+      // Fast path: for Posterized & Layer Maps, rasterize natively from crisp Vector SVG at full 4K/8K/Original!
+      if (resolvedViewType !== 'original' && activeVec && activeHexes.length === activeVec.layers.length) {
+        const svgString = buildLayeredSvgString({
+          vectorData: activeVec,
+          paletteHexes: activeHexes,
+          outputWidth: targetWidth,
+          outputHeight: targetHeight,
+          filterMode,
+          activeIndex: layerState?.activeIndex ?? null,
+          visibleCount,
+          includeSeamSeal: filterMode !== 'solo',
+          outlineOverlay:
+            hasOutline && activeTraceSetup.outlineUrl
+              ? {
+                  dataUrl: activeTraceSetup.outlineUrl,
+                  opacity: activeTraceSetup.outlineOpacity ?? 0.6,
+                }
+              : null,
+          grid: hasGrid ? activeTraceSetup.grid || null : null,
+        });
+
+        const exportCanvas = await renderSvgToCanvas(svgString, targetWidth, targetHeight);
+        const blob = await new Promise<Blob | null>((resolve) =>
+          exportCanvas.toBlob((b) => resolve(b), 'image/png')
+        );
+        if (blob) {
+          triggerBlobDownload(blob, filename);
+          return;
+        }
+        throw new Error(
+          `Your browser could not encode a ${targetWidth}×${targetHeight} PNG. Try 4K or Vector SVG (which never runs out of memory).`
+        );
+      }
+
+      // Fallback / Original image path: draw onto high-resolution canvas
       const exportCanvas = document.createElement('canvas');
       exportCanvas.width = targetWidth;
       exportCanvas.height = targetHeight;
       const ctx = exportCanvas.getContext('2d');
-      if (!ctx) return;
+      if (!ctx) {
+        throw new Error(`Could not allocate canvas for ${targetWidth}×${targetHeight}. Try 4K or Vector SVG.`);
+      }
 
-      // 2. Render base layer at full original resolution
       if (resolvedViewType === 'original' && origImg) {
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(origImg, 0, 0, targetWidth, targetHeight);
-      } else if (
-        origImg &&
-        ((mode === 'color' && rawColorCentroids.length > 0) ||
-          (mode === 'value' && layersCount > 0))
-      ) {
+      } else if (originalImage) {
+        const loadedOrig = origImg || (await loadImage(originalImage));
         const activeCentroidsList = mode === 'color' ? rawColorCentroids : rawValueCentroids;
-        const activeOverrideHexes = mode === 'color' ? colorOverrides : valueOverrides;
-        const overrideRgbColors = activeOverrideHexes.map(hexToRgb);
-        const layerState = activeTraceSetup.layers;
-
-        let filterMode: 'all' | 'solo' | 'buildup' = 'all';
-        let visibleCount = activeCentroidsList.length || layersCount;
-        if (resolvedViewType === 'layers' && layerState) {
-          if (layerState.isSoloMode && layerState.activeIndex !== null) {
-            filterMode = 'solo';
-          } else {
-            filterMode = 'buildup';
-            const totalLayers = layerState.masks.length || layersCount;
-            visibleCount = Math.max(1, Math.round((layerState.timelineProgress / 100) * totalLayers));
-          }
-        }
-
-        const highResLayerCanvas = renderHighResBreakdownCanvas(origImg, targetWidth, targetHeight, {
+        const overrideRgbColors = activeHexes.map(hexToRgb);
+        const highResLayerCanvas = renderHighResBreakdownCanvas(loadedOrig, targetWidth, targetHeight, {
           mode,
           centroids: activeCentroidsList,
           layersCount,
@@ -543,19 +931,11 @@ export default function Home() {
           filterMode,
           activeIndex: layerState?.activeIndex ?? null,
           visibleCount,
+          posterizeSettings,
         });
         ctx.drawImage(highResLayerCanvas, 0, 0, targetWidth, targetHeight);
-      } else if (activeTraceSetup.imageUrls && activeTraceSetup.imageUrls.length > 0) {
-        const loadedBaseImages = await Promise.all(
-          activeTraceSetup.imageUrls.map((url) => loadImage(url))
-        );
-        ctx.imageSmoothingEnabled = false;
-        for (const img of loadedBaseImages) {
-          ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-        }
       }
 
-      // 3. Draw the Outline trace overlay if enabled and available
       if (hasOutline && activeTraceSetup.outlineUrl) {
         const outlineImg = await loadImage(activeTraceSetup.outlineUrl);
         ctx.save();
@@ -566,14 +946,11 @@ export default function Home() {
         ctx.restore();
       }
 
-      // 4. Draw the Reference Grid if enabled
-      if (activeTraceSetup.grid && activeTraceSetup.grid.showGrid) {
+      if (hasGrid && activeTraceSetup.grid) {
         const grid = activeTraceSetup.grid;
         const cols = grid.gridCols;
         const cellSize = targetWidth / cols;
         const rows = Math.ceil(targetHeight / cellSize);
-
-        // Calculate proportional scale from display width to high-quality export width
         const rScale = grid.dimensions.width > 0 ? targetWidth / grid.dimensions.width : 1;
         const thickness = Math.max(0.1, grid.gridThickness * rScale);
 
@@ -582,7 +959,6 @@ export default function Home() {
         ctx.globalAlpha = grid.gridOpacity;
         ctx.lineWidth = thickness;
 
-        // Draw Vertical Grid Lines
         for (let i = 1; i < cols; i++) {
           const x = i * cellSize;
           ctx.beginPath();
@@ -590,8 +966,6 @@ export default function Home() {
           ctx.lineTo(x, targetHeight);
           ctx.stroke();
         }
-
-        // Draw Horizontal Grid Lines
         for (let j = 1; j < rows; j++) {
           const y = j * cellSize;
           ctx.beginPath();
@@ -599,23 +973,70 @@ export default function Home() {
           ctx.lineTo(targetWidth, y);
           ctx.stroke();
         }
-
-        // Draw Outer Border
         ctx.beginPath();
         ctx.rect(0, 0, targetWidth, targetHeight);
         ctx.lineWidth = Math.max(1.5, thickness * 1.2);
         ctx.stroke();
 
-        // Draw Coordinate Labels (Top, Bottom, Left, Right)
+        const diagMode = grid.diagonalMode || 'square';
+        if (grid.showDiagonalLeftRight) {
+          ctx.lineWidth = thickness;
+          for (let c = 0; c < cols; c++) {
+            for (let r = 0; r < rows; r++) {
+              const x0 = c * cellSize;
+              const y0 = r * cellSize;
+              if (x0 >= targetWidth || y0 >= targetHeight) continue;
+              const x2 =
+                diagMode === 'fit-cell'
+                  ? Math.min((c + 1) * cellSize, targetWidth)
+                  : x0 + Math.min(cellSize, targetWidth - x0, targetHeight - y0);
+              const y2 =
+                diagMode === 'fit-cell'
+                  ? Math.min((r + 1) * cellSize, targetHeight)
+                  : y0 + Math.min(cellSize, targetWidth - x0, targetHeight - y0);
+              ctx.beginPath();
+              ctx.moveTo(x0, y0);
+              ctx.lineTo(x2, y2);
+              ctx.stroke();
+            }
+          }
+        }
+        if (grid.showDiagonalRightLeft) {
+          ctx.lineWidth = thickness;
+          for (let c = 0; c < cols; c++) {
+            for (let r = 0; r < rows; r++) {
+              const x0 = c * cellSize;
+              const y0 = r * cellSize;
+              if (x0 >= targetWidth || y0 >= targetHeight) continue;
+              let x1: number, y1: number, x2: number, y2: number;
+              if (diagMode === 'fit-cell') {
+                x1 = Math.min((c + 1) * cellSize, targetWidth);
+                y1 = y0;
+                x2 = x0;
+                y2 = Math.min((r + 1) * cellSize, targetHeight);
+              } else {
+                const tMin = Math.max(0, x0 + cellSize - targetWidth);
+                const tMax = Math.min(cellSize, x0 + cellSize, targetHeight - y0);
+                if (tMax <= tMin) continue;
+                x1 = x0 + cellSize - tMin;
+                y1 = y0 + tMin;
+                x2 = x0 + cellSize - tMax;
+                y2 = y0 + tMax;
+              }
+              ctx.beginPath();
+              ctx.moveTo(x1, y1);
+              ctx.lineTo(x2, y2);
+              ctx.stroke();
+            }
+          }
+        }
+
         const radius = 8 * rScale;
         ctx.font = `bold ${Math.round(9 * rScale)}px monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-
         const getRowLabel = (index: number) => {
-          if (grid.gridLabelStyle === 'numbers') {
-            return (index + 1).toString();
-          }
+          if (grid.gridLabelStyle === 'numbers') return String(index + 1);
           let label = '';
           let temp = index;
           while (temp >= 0) {
@@ -624,200 +1045,46 @@ export default function Home() {
           }
           return label;
         };
-
-        // Draw Top Labels
+        const drawLabel = (x: number, y: number, text: string) => {
+          ctx.beginPath();
+          ctx.arc(x, y, radius, 0, 2 * Math.PI);
+          ctx.fillStyle = '#0f172a';
+          ctx.globalAlpha = 0.8 * grid.gridOpacity;
+          ctx.fill();
+          ctx.strokeStyle = grid.gridColor;
+          ctx.lineWidth = Math.max(1, rScale);
+          ctx.globalAlpha = grid.gridOpacity;
+          ctx.stroke();
+          ctx.fillStyle = '#ffffff';
+          ctx.globalAlpha = 1.0;
+          ctx.fillText(text, x, y);
+        };
         if (grid.showTopLabels) {
           for (let i = 0; i < cols; i++) {
             const x = (i + 0.5) * cellSize;
-            const y = 14 * rScale;
-            if (x > targetWidth) continue;
-
-            ctx.beginPath();
-            ctx.arc(x, y, radius, 0, 2 * Math.PI);
-            ctx.fillStyle = '#0f172a';
-            ctx.globalAlpha = 0.8 * grid.gridOpacity;
-            ctx.fill();
-
-            ctx.strokeStyle = grid.gridColor;
-            ctx.lineWidth = Math.max(1, rScale);
-            ctx.globalAlpha = grid.gridOpacity;
-            ctx.stroke();
-
-            ctx.fillStyle = '#ffffff';
-            ctx.globalAlpha = 1.0;
-            ctx.fillText((i + 1).toString(), x, y);
+            if (x <= targetWidth) drawLabel(x, 14 * rScale, String(i + 1));
           }
         }
-
-        // Draw Bottom Labels
         if (grid.showBottomLabels) {
           for (let i = 0; i < cols; i++) {
             const x = (i + 0.5) * cellSize;
-            const y = targetHeight - 14 * rScale;
-            if (x > targetWidth) continue;
-
-            ctx.beginPath();
-            ctx.arc(x, y, radius, 0, 2 * Math.PI);
-            ctx.fillStyle = '#0f172a';
-            ctx.globalAlpha = 0.8 * grid.gridOpacity;
-            ctx.fill();
-
-            ctx.strokeStyle = grid.gridColor;
-            ctx.lineWidth = Math.max(1, rScale);
-            ctx.globalAlpha = grid.gridOpacity;
-            ctx.stroke();
-
-            ctx.fillStyle = '#ffffff';
-            ctx.globalAlpha = 1.0;
-            ctx.fillText((i + 1).toString(), x, y);
+            if (x <= targetWidth) drawLabel(x, targetHeight - 14 * rScale, String(i + 1));
           }
         }
-
-        // Draw Left Labels
         if (grid.showLeftLabels) {
           for (let j = 0; j < rows; j++) {
-            const x = 14 * rScale;
             const y = (j + 0.5) * cellSize;
-            if (y > targetHeight) continue;
-
-            ctx.beginPath();
-            ctx.arc(x, y, radius, 0, 2 * Math.PI);
-            ctx.fillStyle = '#0f172a';
-            ctx.globalAlpha = 0.8 * grid.gridOpacity;
-            ctx.fill();
-
-            ctx.strokeStyle = grid.gridColor;
-            ctx.lineWidth = Math.max(1, rScale);
-            ctx.globalAlpha = grid.gridOpacity;
-            ctx.stroke();
-
-            ctx.fillStyle = '#ffffff';
-            ctx.globalAlpha = 1.0;
-            ctx.fillText(getRowLabel(j), x, y);
+            if (y <= targetHeight) drawLabel(14 * rScale, y, getRowLabel(j));
           }
         }
-
-        // Draw Right Labels
         if (grid.showRightLabels) {
           for (let j = 0; j < rows; j++) {
-            const x = targetWidth - 14 * rScale;
             const y = (j + 0.5) * cellSize;
-            if (y > targetHeight) continue;
-
-            ctx.beginPath();
-            ctx.arc(x, y, radius, 0, 2 * Math.PI);
-            ctx.fillStyle = '#0f172a';
-            ctx.globalAlpha = 0.8 * grid.gridOpacity;
-            ctx.fill();
-
-            ctx.strokeStyle = grid.gridColor;
-            ctx.lineWidth = Math.max(1, rScale);
-            ctx.globalAlpha = grid.gridOpacity;
-            ctx.stroke();
-
-            ctx.fillStyle = '#ffffff';
-            ctx.globalAlpha = 1.0;
-            ctx.fillText(getRowLabel(j), x, y);
+            if (y <= targetHeight) drawLabel(targetWidth - 14 * rScale, y, getRowLabel(j));
           }
         }
-
-        // Draw Diagonal guide lines inside each cell if enabled
-        const diagMode = grid.diagonalMode || 'square';
-        if (grid.showDiagonalLeftRight) {
-          ctx.save();
-          ctx.strokeStyle = grid.gridColor;
-          ctx.globalAlpha = grid.gridOpacity;
-          ctx.lineWidth = thickness;
-          for (let c = 0; c < cols; c++) {
-            for (let r = 0; r < rows; r++) {
-              const x0 = c * cellSize;
-              const y0 = r * cellSize;
-              if (x0 >= targetWidth || y0 >= targetHeight) continue;
-
-              const x1 = x0;
-              const y1 = y0;
-              let x2: number;
-              let y2: number;
-
-              if (diagMode === 'fit-cell') {
-                x2 = Math.min((c + 1) * cellSize, targetWidth);
-                y2 = Math.min((r + 1) * cellSize, targetHeight);
-              } else {
-                const tMax = Math.min(cellSize, targetWidth - x0, targetHeight - y0);
-                if (tMax <= 0) continue;
-                x2 = x0 + tMax;
-                y2 = y0 + tMax;
-              }
-
-              ctx.beginPath();
-              ctx.moveTo(x1, y1);
-              ctx.lineTo(x2, y2);
-              ctx.stroke();
-            }
-          }
-          ctx.restore();
-        }
-        if (grid.showDiagonalRightLeft) {
-          ctx.save();
-          ctx.strokeStyle = grid.gridColor;
-          ctx.globalAlpha = grid.gridOpacity;
-          ctx.lineWidth = thickness;
-          for (let c = 0; c < cols; c++) {
-            for (let r = 0; r < rows; r++) {
-              const x0 = c * cellSize;
-              const y0 = r * cellSize;
-              if (x0 >= targetWidth || y0 >= targetHeight) continue;
-
-              let x1: number;
-              let y1: number;
-              let x2: number;
-              let y2: number;
-
-              if (diagMode === 'fit-cell') {
-                x1 = Math.min((c + 1) * cellSize, targetWidth);
-                y1 = y0;
-                x2 = x0;
-                y2 = Math.min((r + 1) * cellSize, targetHeight);
-              } else {
-                const tMin = Math.max(0, (x0 + cellSize) - targetWidth);
-                const tMax = Math.min(cellSize, x0 + cellSize, targetHeight - y0);
-                if (tMax <= tMin) continue;
-                x1 = x0 + cellSize - tMin;
-                y1 = y0 + tMin;
-                x2 = x0 + cellSize - tMax;
-                y2 = y0 + tMax;
-              }
-
-              ctx.beginPath();
-              ctx.moveTo(x1, y1);
-              ctx.lineTo(x2, y2);
-              ctx.stroke();
-            }
-          }
-          ctx.restore();
-        }
-
         ctx.restore();
       }
-
-      // 5. Trigger download of composite image with descriptive name
-      let labelType = 'composite';
-      if (resolvedViewType === 'original') {
-        labelType = 'original';
-      } else if (resolvedViewType === 'layers' && activeTraceSetup.layers) {
-        const { isSoloMode, activeIndex } = activeTraceSetup.layers;
-        if (isSoloMode && activeIndex !== null) {
-          labelType = `layer-${activeIndex + 1}-solo`;
-        } else {
-          labelType = `layers-buildup`;
-        }
-      } else {
-        labelType = 'posterized';
-      }
-
-      const hasGridStr = hasGrid ? '-grid' : '';
-      const hasOutlineStr = hasOutline ? '-outline' : '';
-      const filename = `paint-breakdown-${labelType}${hasGridStr}${hasOutlineStr}-highres.png`;
 
       const blob = await new Promise<Blob | null>((resolve) =>
         exportCanvas.toBlob((b) => resolve(b), 'image/png')
@@ -825,26 +1092,15 @@ export default function Home() {
       if (blob) {
         triggerBlobDownload(blob, filename);
       } else {
-        const dataUrl = exportCanvas.toDataURL('image/png');
-        const link = document.createElement('a');
-        link.href = dataUrl;
-        link.download = filename;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
+        throw new Error(
+          `Your browser could not encode a ${targetWidth}×${targetHeight} PNG. Try 4K or Vector SVG.`
+        );
       }
-
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to export high-quality composition:', err);
-      // Fallback
-      if (activeTraceSetup.imageUrls && activeTraceSetup.imageUrls[0]) {
-        const link = document.createElement('a');
-        link.href = activeTraceSetup.imageUrls[0];
-        link.download = `paint-breakdown-fallback.png`;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-      }
+      setExportError(err?.message || 'Failed to export high-resolution image. Try 4K or Vector SVG.');
+    } finally {
+      setIsExporting(false);
     }
   };
 
@@ -860,6 +1116,23 @@ export default function Home() {
     document.body.removeChild(link);
   };
 
+  const handleBackToUpload = () => {
+    setOriginalImage(null);
+    setActiveIndex(null);
+    setClusteredCanvasUrl(null);
+    setValueCanvasUrl(null);
+    setColorVectorData(null);
+    setValueVectorData(null);
+    setExportError(null);
+    setImageDimensions(null);
+    setActiveProject(null);
+    setAiGuidance(null);
+    setAiError(null);
+    setActiveTraceSetup(null);
+    activeCanvasRef.current = null;
+    smoothedCanvasRef.current = null;
+  };
+
   // Active representations
   const activeCentroids = mode === 'color' ? colorCentroids : valueCentroids;
   const activeMasksMap = mode === 'color' ? colorMasks : valueMasks;
@@ -870,6 +1143,77 @@ export default function Home() {
 
   return (
     <div id="paint-breakdown-studio-page" className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans select-none antialiased selection:bg-amber-500/25">
+      {originalImage && isMobile ? (
+        <MobileStudioEditor
+          originalImage={originalImage}
+          clusteredCanvasUrl={clusteredCanvasUrl}
+          valueCanvasUrl={valueCanvasUrl}
+          outlineUrl={outlineUrl}
+          masks={activeMasksMap}
+          mode={mode}
+          onModeChange={(m) => {
+            setMode(m);
+            setActiveIndex(null);
+          }}
+          layersCount={layersCount}
+          onLayersCountChange={(count) => {
+            setLayersCount(count);
+            if (activeIndex !== null && activeIndex >= count) {
+              setActiveIndex(null);
+            }
+          }}
+          posterizeSettings={posterizeSettings}
+          onPosterizeSettingsChange={setPosterizeSettings}
+          aiGuidance={aiGuidance}
+          isAiAnalyzing={isAiAnalyzing}
+          aiError={aiError}
+          onRunAiPosterizeGuide={handleRunAiPosterizeGuide}
+          onClearAiGuidance={() => setAiGuidance(null)}
+          onDismissAiError={() => setAiError(null)}
+          showOutline={showOutline}
+          onToggleOutline={setShowOutline}
+          outlineOpacity={outlineOpacity}
+          onOutlineOpacityChange={setOutlineOpacity}
+          outlineThreshold={outlineThreshold}
+          onOutlineThresholdChange={setOutlineThreshold}
+          activeIndex={activeIndex}
+          onSelectIndex={setActiveIndex}
+          centroids={activeCentroids}
+          selectedPaletteId={selectedPaletteId}
+          onSelectPaletteId={setSelectedPaletteId}
+          customPalettes={customPalettes}
+          onPalettesChange={handlePalettesChange}
+          activeOverrides={mode === 'color' ? colorOverrides : valueOverrides}
+          defaultHexes={mode === 'color' ? defaultColorHexes : defaultValueHexes}
+          onChangeOverrideColor={handleChangeOverrideColor}
+          onMatchAllToSuggestions={handleMatchAllToSuggestions}
+          onResetAllToDefault={handleResetAllToDefault}
+          onResetSingleToDefault={handleResetSingleToDefault}
+          imageDimensions={imageDimensions}
+          vectorData={mode === 'color' ? colorVectorData : valueVectorData}
+          exportResolution={exportResolution}
+          onExportResolutionChange={(r) => {
+            setExportResolution(r);
+            setExportError(null);
+          }}
+          isExporting={isExporting}
+          exportError={exportError}
+          onDismissExportError={() => setExportError(null)}
+          isProcessing={isProcessing}
+          onDownloadCurrent={handleDownloadCurrent}
+          onDownloadSvg={handleDownloadSvg}
+          onDownloadOutline={handleDownloadOutline}
+          onOpenTrace={setTraceSetup}
+          onActiveSetupChange={setActiveTraceSetup}
+          onBackToUpload={handleBackToUpload}
+          onOpenProjects={() => setShowHomeProjectManager(true)}
+          onOpenPaletteManager={() => setShowHomePaletteManager(true)}
+          user={user}
+          onLogin={loginWithGoogle}
+          onLogout={logoutUser}
+        />
+      ) : (
+      <>
       {/* Visual Navigation Header */}
       <header className="bg-slate-900 border-b border-slate-800 py-3 px-4 sm:px-6 shadow-md shrink-0">
         <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
@@ -989,7 +1333,7 @@ export default function Home() {
                     style={{ minHeight: '44px' }}
                   >
                     <div className="h-10 w-10 shrink-0 rounded overflow-hidden bg-slate-950">
-                      <img src={demo.url} alt={demo.name} className="h-full w-full object-cover group-hover:scale-105 transition" />
+                      <img src={demo.url} alt={demo.name} crossOrigin="anonymous" className="h-full w-full object-cover group-hover:scale-105 transition" />
                     </div>
                     <div>
                       <h4 className="text-xs font-bold text-slate-200">{demo.name}</h4>
@@ -1064,14 +1408,7 @@ export default function Home() {
                   Save / Manage Projects
                 </button>
                 <button
-                  onClick={() => {
-                    setOriginalImage(null);
-                    setActiveIndex(null);
-                    setClusteredCanvasUrl(null);
-                    setValueCanvasUrl(null);
-                    setImageDimensions(null);
-                    setActiveProject(null);
-                  }}
+                  onClick={handleBackToUpload}
                   className="text-xs font-bold text-slate-400 hover:text-slate-100 px-4 py-2 bg-slate-950 border border-slate-850 rounded-lg hover:border-slate-700 transition"
                   style={{ minHeight: '38px' }}
                 >
@@ -1100,6 +1437,10 @@ export default function Home() {
                     onOpenTrace={setTraceSetup}
                     onActiveSetupChange={setActiveTraceSetup}
                     onDownloadPreview={handleDownloadCurrent}
+                    onDownloadSvg={handleDownloadSvg}
+                    vectorData={mode === 'color' ? colorVectorData : valueVectorData}
+                    activeOverrides={mode === 'color' ? colorOverrides : valueOverrides}
+                    isExporting={isExporting}
                   />
                 ) : (
                   <Coach referenceImage={originalImage} />
@@ -1115,7 +1456,20 @@ export default function Home() {
                     setActiveIndex(null);
                   }}
                   layersCount={layersCount}
-                  onLayersCountChange={setLayersCount}
+                  onLayersCountChange={(count) => {
+                    setLayersCount(count);
+                    if (activeIndex !== null && activeIndex >= count) {
+                      setActiveIndex(null);
+                    }
+                  }}
+                  posterizeSettings={posterizeSettings}
+                  onPosterizeSettingsChange={setPosterizeSettings}
+                  aiGuidance={aiGuidance}
+                  isAiAnalyzing={isAiAnalyzing}
+                  aiError={aiError}
+                  onRunAiPosterizeGuide={handleRunAiPosterizeGuide}
+                  onClearAiGuidance={() => setAiGuidance(null)}
+                  onDismissAiError={() => setAiError(null)}
                   showOutline={showOutline}
                   onToggleOutline={setShowOutline}
                   outlineOpacity={outlineOpacity}
@@ -1123,7 +1477,17 @@ export default function Home() {
                   outlineThreshold={outlineThreshold}
                   onOutlineThresholdChange={setOutlineThreshold}
                   onDownloadCurrent={handleDownloadCurrent}
+                  onDownloadSvg={handleDownloadSvg}
                   onDownloadOutline={handleDownloadOutline}
+                  exportResolution={exportResolution}
+                  onExportResolutionChange={(r) => {
+                    setExportResolution(r);
+                    setExportError(null);
+                  }}
+                  isExporting={isExporting}
+                  exportError={exportError}
+                  onDismissExportError={() => setExportError(null)}
+                  imageDimensions={imageDimensions}
                   isProcessing={isProcessing}
                   activeTab={activeTab}
                   onTabChange={setActiveTab}
@@ -1159,6 +1523,8 @@ export default function Home() {
           <span>© 2026 Google AI Studio Build</span>
         </div>
       </footer>
+      </>
+      )}
       {showHomePaletteManager && (
         <PaletteManager
           customPalettes={customPalettes}

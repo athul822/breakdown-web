@@ -6,6 +6,7 @@
 import React, { useState } from 'react';
 import { Sparkles, RefreshCw, Upload as UploadIcon, CheckCircle, Award, Compass, MessageCircle, Layers } from 'lucide-react';
 import Upload from './Upload';
+import { compressBase64Image, loadImage, resizeImageToCanvas } from '../utils/image';
 
 interface CoachFeedback {
   overall: string;
@@ -50,27 +51,56 @@ export default function Coach({ referenceImage }: CoachProps) {
     }, 2800);
 
     try {
+      const prepareImageForAi = async (imgSrc: string): Promise<string> => {
+        if (imgSrc.startsWith('data:image/')) {
+          return compressBase64Image(imgSrc, 1024);
+        }
+        const img = await loadImage(imgSrc);
+        const canvas = resizeImageToCanvas(img, 1024);
+        return canvas.toDataURL('image/jpeg', 0.85);
+      };
+
+      const [compactReference, compactPainted] = await Promise.all([
+        prepareImageForAi(referenceImage),
+        prepareImageForAi(studentPainting),
+      ]);
+
       const res = await fetch('/api/coach', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          referenceImage,
-          paintedImage: studentPainting,
+          referenceImage: compactReference,
+          paintedImage: compactPainted,
         }),
       });
 
       clearInterval(stepInterval);
 
-      if (!res.ok) {
-        const errData = await res.json();
-        throw new Error(errData.error || 'Server error. Please verify GEMINI_API_KEY config.');
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
       }
 
-      const data = (await res.json()) as CoachFeedback;
-      setFeedback(data);
+      if (!res.ok) {
+        throw new Error(
+          data?.error ||
+            (res.status === 413
+              ? 'Uploaded images are too large for analysis.'
+              : `Server error (HTTP ${res.status}). Please verify GEMINI_API_KEY config.`)
+        );
+      }
+
+      if (!data || typeof data !== 'object') {
+        throw new Error('Unexpected response format from AI Painting Coach.');
+      }
+
+      setFeedback(data as CoachFeedback);
     } catch (err: any) {
       clearInterval(stepInterval);
-      setError(err.message || 'An error occurred during critique generation.');
+      setError(err?.message || 'An error occurred during critique generation.');
     } finally {
       setIsAnalyzing(false);
     }

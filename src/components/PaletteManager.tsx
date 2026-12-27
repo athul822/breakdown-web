@@ -990,10 +990,10 @@ export default function PaletteManager({
   const activeHsl = selectedWheelColor ? hexToHsl(selectedWheelColor.hex) : { h: 0, s: 0, l: 0 };
 
   return (
-    <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4 z-50 overflow-y-auto">
+    <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4 z-[60] overflow-y-auto">
       {/* Toast notifications */}
       {toast && (
-        <div className="fixed top-6 right-6 z-55 flex items-center gap-3 bg-slate-950 border border-slate-800 text-xs font-bold text-slate-200 px-4 py-3 rounded-xl shadow-2xl animate-in fade-in slide-in-from-top-4 duration-300">
+        <div className="fixed top-6 right-6 z-[70] flex items-center gap-3 bg-slate-950 border border-slate-800 text-xs font-bold text-slate-200 px-4 py-3 rounded-xl shadow-2xl animate-in fade-in slide-in-from-top-4 duration-300">
           <div className={`w-2.5 h-2.5 rounded-full ${
             toast.type === 'success' ? 'bg-emerald-500 shadow-lg shadow-emerald-500/50' :
             toast.type === 'error' ? 'bg-red-500 shadow-lg shadow-red-500/50' :
@@ -1010,7 +1010,7 @@ export default function PaletteManager({
       {deleteConfirmId && (() => {
         const target = customPalettes.find(p => p.id === deleteConfirmId);
         return (
-          <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4 z-55">
+          <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4 z-[70]">
             <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-sm w-full shadow-2xl overflow-hidden p-6 text-center space-y-4 animate-in zoom-in-95 duration-200">
               <div className="mx-auto w-12 h-12 bg-red-500/10 text-red-500 rounded-full flex items-center justify-center">
                 <Trash2 className="w-6 h-6" />

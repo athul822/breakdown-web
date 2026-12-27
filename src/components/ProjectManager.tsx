@@ -173,11 +173,11 @@ export default function ProjectManager({
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-4 animate-fadeIn">
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-4 animate-fadeIn">
       {/* Toast Notification */}
       {toast && (
         <div
-          className={`fixed top-6 right-6 z-50 flex items-center gap-2.5 px-4 py-3 rounded-xl border shadow-2xl transition duration-300 transform translate-y-0 text-xs font-bold ${
+          className={`fixed top-6 right-6 z-[70] flex items-center gap-2.5 px-4 py-3 rounded-xl border shadow-2xl transition duration-300 transform translate-y-0 text-xs font-bold ${
             toast.type === 'success'
               ? 'bg-emerald-950/90 text-emerald-300 border-emerald-800/40'
               : toast.type === 'error'

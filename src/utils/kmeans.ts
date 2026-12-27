@@ -4,6 +4,14 @@
  */
 
 import { LAB, RGB, rgbToLab, labToRgb, deltaE } from './image';
+import { PosterizeSettings } from '../types/posterize';
+import {
+  applyEdgePreservingSmoothing,
+  computeColorLabelMap,
+  computeValueLabelMap,
+  refineLabelMap,
+  renderAntiAliasedCompositeData,
+} from './posterize';
 
 /**
  * Runs K-Means clustering on LAB points to find K centroids
@@ -266,14 +274,9 @@ export function applyKMeansToCanvas(
   return { canvas: destCanvas, masks };
 }
 
-const SRGB_LINEAR_LUT = Float64Array.from({ length: 256 }, (_, i) => {
-  const c = i / 255;
-  return c > 0.04045 ? Math.pow((c + 0.055) / 1.055, 2.4) : c / 12.92;
-});
-
 /**
  * Renders a full-resolution posterized or layer-filtered image directly into a single canvas
- * without allocating per-layer canvases, preserving original uploaded image resolution.
+ * with edge-preserving smoothing, speckle cleanup, and anti-aliased boundaries.
  */
 export function renderHighResBreakdownCanvas(
   sourceImg: HTMLImageElement,
@@ -287,6 +290,7 @@ export function renderHighResBreakdownCanvas(
     filterMode: 'all' | 'solo' | 'buildup';
     activeIndex?: number | null;
     visibleCount?: number;
+    posterizeSettings?: PosterizeSettings;
   }
 ): HTMLCanvasElement {
   const srcCanvas = document.createElement('canvas');
@@ -294,115 +298,78 @@ export function renderHighResBreakdownCanvas(
   srcCanvas.height = targetHeight;
   const srcCtx = srcCanvas.getContext('2d')!;
   srcCtx.drawImage(sourceImg, 0, 0, targetWidth, targetHeight);
-  const srcData = srcCtx.getImageData(0, 0, targetWidth, targetHeight).data;
+
+  const {
+    mode,
+    centroids,
+    layersCount,
+    overrideRgbColors,
+    filterMode,
+    activeIndex,
+    visibleCount,
+    posterizeSettings,
+  } = options;
+
+  const smoothing = posterizeSettings?.smoothing ?? 45;
+  const minRegionSize = posterizeSettings?.minRegionSize ?? 40;
+  const edgeSoftness = posterizeSettings?.edgeSoftness ?? 45;
+
+  const smoothedCanvas = applyEdgePreservingSmoothing(srcCanvas, smoothing);
+
+  const numClasses = mode === 'color' ? centroids.length : layersCount;
+  const rawLabels =
+    mode === 'color'
+      ? computeColorLabelMap(smoothedCanvas, centroids)
+      : computeValueLabelMap(smoothedCanvas, layersCount);
+
+  const cleanedLabels = refineLabelMap(
+    rawLabels,
+    targetWidth,
+    targetHeight,
+    numClasses,
+    minRegionSize,
+    edgeSoftness
+  );
+
+  const paletteRgb: RGB[] = [];
+  if (mode === 'color') {
+    for (let c = 0; c < centroids.length; c++) {
+      paletteRgb.push(overrideRgbColors[c] || labToRgb(centroids[c]));
+    }
+  } else {
+    for (let idx = 0; idx < layersCount; idx++) {
+      const gray = Math.round((idx / Math.max(1, layersCount - 1)) * 255);
+      paletteRgb.push(overrideRgbColors[idx] || { r: gray, g: gray, b: gray });
+    }
+  }
+
+  let visibilityMask: Uint8Array | undefined;
+  if (filterMode !== 'all') {
+    visibilityMask = new Uint8Array(numClasses);
+    for (let idx = 0; idx < numClasses; idx++) {
+      if (filterMode === 'solo') {
+        visibilityMask[idx] = activeIndex !== null && activeIndex !== undefined && idx === activeIndex ? 1 : 0;
+      } else if (filterMode === 'buildup') {
+        visibilityMask[idx] = idx < (visibleCount ?? numClasses) ? 1 : 0;
+      }
+    }
+  }
+
+  const outData = renderAntiAliasedCompositeData(
+    cleanedLabels,
+    targetWidth,
+    targetHeight,
+    paletteRgb,
+    edgeSoftness,
+    visibilityMask
+  );
 
   const destCanvas = document.createElement('canvas');
   destCanvas.width = targetWidth;
   destCanvas.height = targetHeight;
   const destCtx = destCanvas.getContext('2d')!;
-  const destImgData = destCtx.createImageData(targetWidth, targetHeight);
-  const destData = destImgData.data;
-
-  const { mode, centroids, layersCount, overrideRgbColors, filterMode, activeIndex, visibleCount } = options;
-
-  const isIndexVisible = (idx: number): boolean => {
-    if (filterMode === 'all') return true;
-    if (filterMode === 'solo') return activeIndex !== null && activeIndex !== undefined && idx === activeIndex;
-    if (filterMode === 'buildup') return idx < (visibleCount ?? centroids.length);
-    return true;
-  };
-
-  if (mode === 'color') {
-    const k = centroids.length;
-    const cL = new Float64Array(k);
-    const cA = new Float64Array(k);
-    const cB = new Float64Array(k);
-    const cR = new Uint8Array(k);
-    const cG = new Uint8Array(k);
-    const cBl = new Uint8Array(k);
-
-    for (let c = 0; c < k; c++) {
-      cL[c] = centroids[c].l;
-      cA[c] = centroids[c].a;
-      cB[c] = centroids[c].b;
-      const rgb = overrideRgbColors[c] || labToRgb(centroids[c]);
-      cR[c] = rgb.r;
-      cG[c] = rgb.g;
-      cBl[c] = rgb.b;
-    }
-
-    const X_R = 0.95047;
-    const Y_R = 1.00000;
-    const Z_R = 1.08883;
-
-    for (let i = 0; i < srcData.length; i += 4) {
-      if (srcData[i + 3] < 10) continue;
-
-      const rLin = SRGB_LINEAR_LUT[srcData[i]];
-      const gLin = SRGB_LINEAR_LUT[srcData[i + 1]];
-      const bLin = SRGB_LINEAR_LUT[srcData[i + 2]];
-
-      const xN = (rLin * 0.4124 + gLin * 0.3576 + bLin * 0.1805) / X_R;
-      const yN = (rLin * 0.2126 + gLin * 0.7152 + bLin * 0.0722) / Y_R;
-      const zN = (rLin * 0.0193 + gLin * 0.1192 + bLin * 0.9505) / Z_R;
-
-      const fx = xN > 0.008856 ? Math.cbrt(xN) : 7.787 * xN + 16 / 116;
-      const fy = yN > 0.008856 ? Math.cbrt(yN) : 7.787 * yN + 16 / 116;
-      const fz = zN > 0.008856 ? Math.cbrt(zN) : 7.787 * zN + 16 / 116;
-
-      const l = 116 * fy - 16;
-      const aVal = 500 * (fx - fy);
-      const bVal = 200 * (fy - fz);
-
-      let bestIdx = 0;
-      let minDistSq = Infinity;
-      for (let c = 0; c < k; c++) {
-        const dl = l - cL[c];
-        const da = aVal - cA[c];
-        const db = bVal - cB[c];
-        const distSq = dl * dl + da * da + db * db;
-        if (distSq < minDistSq) {
-          minDistSq = distSq;
-          bestIdx = c;
-        }
-      }
-
-      if (isIndexVisible(bestIdx)) {
-        destData[i] = cR[bestIdx];
-        destData[i + 1] = cG[bestIdx];
-        destData[i + 2] = cBl[bestIdx];
-        destData[i + 3] = 255;
-      }
-    }
-  } else {
-    const vR = new Uint8Array(layersCount);
-    const vG = new Uint8Array(layersCount);
-    const vB = new Uint8Array(layersCount);
-    for (let idx = 0; idx < layersCount; idx++) {
-      const gray = Math.round((idx / Math.max(1, layersCount - 1)) * 255);
-      const rgb = overrideRgbColors[idx] || { r: gray, g: gray, b: gray };
-      vR[idx] = rgb.r;
-      vG[idx] = rgb.g;
-      vB[idx] = rgb.b;
-    }
-
-    for (let i = 0; i < srcData.length; i += 4) {
-      if (srcData[i + 3] < 10) continue;
-      const luminance = 0.299 * srcData[i] + 0.587 * srcData[i + 1] + 0.114 * srcData[i + 2];
-      let levelIdx = Math.floor((luminance / 256) * layersCount);
-      if (levelIdx < 0) levelIdx = 0;
-      else if (levelIdx >= layersCount) levelIdx = layersCount - 1;
-
-      if (isIndexVisible(levelIdx)) {
-        destData[i] = vR[levelIdx];
-        destData[i + 1] = vG[levelIdx];
-        destData[i + 2] = vB[levelIdx];
-        destData[i + 3] = 255;
-      }
-    }
-  }
-
-  destCtx.putImageData(destImgData, 0, 0);
+  destCtx.putImageData(new ImageData(new Uint8ClampedArray(outData), targetWidth, targetHeight), 0, 0);
   return destCanvas;
 }
+
 

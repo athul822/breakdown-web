@@ -7,6 +7,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Eye, ChevronLeft, ChevronRight, Play, Maximize2, Minimize2, Layers, CheckSquare, Grid, Settings, Camera, Download } from 'lucide-react';
 import { StudioMode } from './Toolbar';
 import { TraceSetup } from './TraceMode';
+import { VectorBreakdown } from '../utils/vectorize';
 
 interface LayerMask {
   levelIdx?: number;
@@ -30,6 +31,10 @@ interface LayerViewerProps {
   onOpenTrace?: (setup: TraceSetup) => void;
   onActiveSetupChange?: (setup: TraceSetup) => void;
   onDownloadPreview?: () => void;
+  onDownloadSvg?: () => void;
+  vectorData?: VectorBreakdown | null;
+  activeOverrides?: string[];
+  isExporting?: boolean;
 }
 
 export default function LayerViewer({
@@ -47,6 +52,10 @@ export default function LayerViewer({
   onOpenTrace,
   onActiveSetupChange,
   onDownloadPreview,
+  onDownloadSvg,
+  vectorData,
+  activeOverrides,
+  isExporting = false,
 }: LayerViewerProps) {
   const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
   const [viewType, setViewType] = useState<'original' | 'breakdown' | 'layers'>('breakdown');
@@ -235,7 +244,7 @@ export default function LayerViewer({
 
       if (touchStartDist > 0) {
         const factor = currentDist / touchStartDist;
-        const newZoom = Math.max(1, Math.min(8, touchStartZoom * factor));
+        const newZoom = Math.max(1, Math.min(20, touchStartZoom * factor));
         setZoom(newZoom);
 
         const currentMidX = (touch1.clientX + touch2.clientX) / 2;
@@ -269,12 +278,12 @@ export default function LayerViewer({
   };
 
   const handleZoomIn = () => {
-    setZoom((prev) => Math.min(8, prev + 0.5));
+    setZoom((prev) => Math.min(20, prev < 4 ? prev + 0.5 : prev < 10 ? prev + 1 : prev + 2));
   };
 
   const handleZoomOut = () => {
     setZoom((prev) => {
-      const next = Math.max(1, prev - 0.5);
+      const next = Math.max(1, prev <= 4 ? prev - 0.5 : prev <= 10 ? prev - 1 : prev - 2);
       if (next === 1) {
         setPan({ x: 0, y: 0 });
       }
@@ -528,17 +537,31 @@ export default function LayerViewer({
             )}
           </button>
 
-          {/* Download Preview Button */}
+          {/* Download Preview & Vector SVG Buttons */}
           {originalImage && onDownloadPreview && (
             <button
               type="button"
               onClick={onDownloadPreview}
-              className="ml-2 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 border border-amber-600/20 text-[11px] font-bold text-slate-950 transition-all shadow-md cursor-pointer"
-              title="Download exact high-quality composition shown in the preview (with grid, outline, layers, etc.)"
+              disabled={isExporting}
+              className="ml-2 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-60 border border-amber-600/20 text-[11px] font-bold text-slate-950 transition-all shadow-md cursor-pointer whitespace-nowrap"
+              title="Download high-resolution composition shown in the preview (Original / 4K / 8K)"
               style={{ minHeight: '26px' }}
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Download Preview</span>
+              <span>{isExporting ? 'Exporting...' : 'Download'}</span>
+            </button>
+          )}
+          {originalImage && onDownloadSvg && viewType !== 'original' && vectorData && (
+            <button
+              type="button"
+              onClick={onDownloadSvg}
+              disabled={isExporting}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-60 border border-amber-500/35 text-[11px] font-bold text-amber-400 hover:text-amber-300 transition-all shadow-sm cursor-pointer whitespace-nowrap"
+              title="Download infinitely zoomable layered Vector SVG"
+              style={{ minHeight: '26px' }}
+            >
+              <Download className="w-3 h-3" />
+              <span>SVG</span>
             </button>
           )}
         </div>
@@ -596,21 +619,79 @@ export default function LayerViewer({
                       />
                     )}
 
-                    {/* Posterized Breakdown Image */}
+                    {/* Posterized Breakdown Image (Inline Vector SVG for infinite zoom sharpness) */}
                     {viewType === 'breakdown' && (
-                      <img
-                        src={mode === 'color' ? clusteredCanvasUrl || undefined : valueCanvasUrl || undefined}
-                        alt="Full Breakdown"
-                        className="w-full h-full block select-none"
-                      />
+                      vectorData && activeOverrides && activeOverrides.length > 0 ? (
+                        <svg
+                          viewBox={`0 0 ${vectorData.width} ${vectorData.height}`}
+                          preserveAspectRatio="none"
+                          shapeRendering="geometricPrecision"
+                          className="w-full h-full block select-none"
+                          aria-label="Full Vector Breakdown"
+                        >
+                          {vectorData.layers.map((layer) => {
+                            if (!layer.pathData) return null;
+                            const hex = activeOverrides[layer.idx] || '#000000';
+                            return (
+                              <path
+                                key={`vec-full-${layer.idx}`}
+                                d={layer.pathData}
+                                fill={hex}
+                                fillRule="evenodd"
+                                stroke={hex}
+                                strokeWidth={0.6}
+                                strokeLinejoin="round"
+                                paintOrder="stroke fill"
+                              />
+                            );
+                          })}
+                        </svg>
+                      ) : (
+                        <img
+                          src={mode === 'color' ? clusteredCanvasUrl || undefined : valueCanvasUrl || undefined}
+                          alt="Full Breakdown"
+                          className="w-full h-full block select-none"
+                        />
+                      )
                     )}
 
-                    {/* Layer Maps */}
+                    {/* Layer Maps (Inline Vector SVG for infinite zoom sharpness) */}
                     {viewType === 'layers' && (
                       <div className="relative w-full h-full bg-transparent flex items-center justify-center">
-                        {isSoloMode && activeIndex !== null ? (
+                        {vectorData && activeOverrides && activeOverrides.length > 0 ? (
+                          <svg
+                            viewBox={`0 0 ${vectorData.width} ${vectorData.height}`}
+                            preserveAspectRatio="none"
+                            shapeRendering="geometricPrecision"
+                            className="absolute inset-0 w-full h-full z-10 select-none"
+                            aria-label="Vector Layer Map"
+                          >
+                            {vectorData.layers.map((layer) => {
+                              if (!layer.pathData) return null;
+                              if (isSoloMode && activeIndex !== null) {
+                                if (layer.idx !== activeIndex) return null;
+                              } else if (layer.idx >= visibleCount) {
+                                return null;
+                              }
+                              const hex = activeOverrides[layer.idx] || '#000000';
+                              const isSolo = isSoloMode && activeIndex !== null;
+                              return (
+                                <path
+                                  key={`vec-layer-${layer.idx}`}
+                                  d={layer.pathData}
+                                  fill={hex}
+                                  fillRule="evenodd"
+                                  stroke={isSolo ? undefined : hex}
+                                  strokeWidth={isSolo ? undefined : 0.6}
+                                  strokeLinejoin="round"
+                                  paintOrder="stroke fill"
+                                />
+                              );
+                            })}
+                          </svg>
+                        ) : isSoloMode && activeIndex !== null ? (
                           <img
-                            src={masks[activeIndex].maskDataUrl}
+                            src={masks[activeIndex]?.maskDataUrl}
                             alt={`Solo Layer ${activeIndex + 1}`}
                             className="absolute inset-0 w-full h-full z-10 select-none"
                           />
@@ -973,9 +1054,9 @@ export default function LayerViewer({
                 <button
                   type="button"
                   onClick={handleZoomIn}
-                  disabled={zoom >= 8}
+                  disabled={zoom >= 20}
                   className="p-1 rounded-lg bg-slate-950 hover:bg-slate-800 text-slate-400 hover:text-white border border-slate-800 disabled:opacity-30 disabled:hover:text-slate-400 transition flex items-center justify-center font-bold"
-                  title="Zoom In"
+                  title="Zoom In (up to 20x Vector Zoom)"
                   style={{ width: '28px', height: '28px', minHeight: '28px' }}
                 >
                   +
