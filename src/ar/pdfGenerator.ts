@@ -20,6 +20,8 @@ import {
 } from './types';
 import { validateBoard, validateRegistrationConfig } from './validation';
 
+export type PdfExportFormat = 'a4-sheet' | 'assembled-board';
+
 export interface PdfGenerationResult {
   doc: jsPDF;
   filename: string;
@@ -27,6 +29,7 @@ export interface PdfGenerationResult {
   pageWidthMm: number;
   pageHeightMm: number;
   layoutMode: ArRegistrationConfig['layoutMode'];
+  exportFormat?: PdfExportFormat;
 }
 
 export interface PdfDownloadResult {
@@ -523,10 +526,199 @@ function renderDetachableTabsPage1(doc: jsPDF, config: ArRegistrationConfig): vo
 }
 
 /**
+ * Render Page 1 as a full-size 1:1 assembled rigid registration board.
+ * Page dimensions are sized strictly to fit the full board at true physical
+ * millimetres (zero downscaling) plus header/ruler/margin space.
+ */
+function renderAssembledBoardPage1(
+  doc: jsPDF,
+  config: ArRegistrationConfig,
+  pageW: number,
+  pageH: number,
+  marginMm: number,
+  headerH: number
+): void {
+  const contentW = pageW - marginMm * 2;
+  const boardW = config.boardBoundsMm.widthMm;
+  const boardH = config.boardBoundsMm.heightMm;
+
+  // Header
+  doc.setTextColor(0, 0, 0);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.text('PAINT BREAKDOWN — ASSEMBLED AR REGISTRATION BOARD (1:1 FULL SIZE)', marginMm, 12.5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.2);
+  doc.setTextColor(40, 40, 40);
+  doc.text(
+    `Board ID: ${config.boardId}   |   Dictionary: ${config.dictionary}   |   Sheet v${config.sheetVersion}   |   Frame: ${boardW} × ${boardH} mm   |   Page Size: ${roundMm(
+      pageW
+    )} × ${roundMm(pageH)} mm`,
+    marginMm,
+    17
+  );
+
+  // Monochrome 100% scale warning box
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.45);
+  doc.setFillColor(255, 255, 255);
+  doc.rect(marginMm, 19.5, contentW, 7.2, 'S');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.4);
+  doc.setTextColor(0, 0, 0);
+  doc.text(
+    `PRINT AT 100% / ACTUAL SIZE (${roundMm(pageW)} × ${roundMm(
+      pageH
+    )} mm SHEET) — DISABLE "FIT TO PAGE", "SHRINK TO FIT", OR AUTOMATIC SCALING.`,
+    pageW / 2,
+    24.1,
+    { align: 'center' }
+  );
+
+  // Center the full rigid board at true 1:1 mm scale
+  const offsetX = (pageW - boardW) / 2;
+  const offsetY = headerH + 6;
+
+  // Outer trim / cutting guide for the assembled rigid board
+  doc.setDrawColor(70, 70, 70);
+  doc.setLineWidth(0.35);
+  doc.setLineDashPattern([3, 2], 0);
+  doc.rect(offsetX, offsetY, boardW, boardH, 'S');
+  doc.setLineDashPattern([], 0);
+
+  // Origin dot and label strictly outside the trim line
+  doc.setFillColor(0, 0, 0);
+  doc.circle(offsetX, offsetY, 0.9, 'F');
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(5.8);
+  doc.setTextColor(50, 50, 50);
+  doc.text(
+    `Board Origin (0, 0) mm — trim on dashed outer border (${boardW} × ${boardH} mm)`,
+    offsetX + 2.2,
+    offsetY - 1.8
+  );
+
+  // Reference drawing surface placement box
+  const surfX = offsetX + config.drawingSurface.positionMm.xMm;
+  const surfY = offsetY + config.drawingSurface.positionMm.yMm;
+  const surfW = config.drawingSurface.widthMm;
+  const surfH = config.drawingSurface.heightMm;
+
+  doc.setDrawColor(110, 110, 110);
+  doc.setLineWidth(0.25);
+  doc.setLineDashPattern([2.2, 1.8], 0);
+  doc.rect(surfX, surfY, surfW, surfH, 'S');
+  doc.setLineDashPattern([], 0);
+
+  // Diagonal center-to-center squareness guide lines
+  const tlC = config.markers[0].centerMm;
+  const trC = config.markers[1].centerMm;
+  const brC = config.markers[2].centerMm;
+  const blC = config.markers[3].centerMm;
+  doc.setDrawColor(185, 185, 185);
+  doc.setLineWidth(0.2);
+  doc.setLineDashPattern([1.5, 1.5], 0);
+  doc.line(offsetX + tlC.xMm, offsetY + tlC.yMm, offsetX + brC.xMm, offsetY + brC.yMm);
+  doc.line(offsetX + trC.xMm, offsetY + trC.yMm, offsetX + blC.xMm, offsetY + blC.yMm);
+  doc.setLineDashPattern([], 0);
+
+  // Crisp solid corner brackets at exact drawing paper corners
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.45);
+  const bracketArm = Math.min(10, surfW * 0.12, surfH * 0.12);
+  drawCornerBracket(doc, surfX, surfY, 1, 1, bracketArm);
+  drawCornerBracket(doc, surfX + surfW, surfY, -1, 1, bracketArm);
+  drawCornerBracket(doc, surfX + surfW, surfY + surfH, -1, -1, bracketArm);
+  drawCornerBracket(doc, surfX, surfY + surfH, 1, -1, bracketArm);
+
+  // Minimal paper placement text centered inside the drawing guide
+  doc.setTextColor(70, 70, 70);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.text(
+    'DRAWING PAPER PLACEMENT ZONE',
+    surfX + surfW / 2,
+    surfY + surfH / 2 - 5,
+    { align: 'center' }
+  );
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.6);
+  doc.text(
+    `${config.drawingSurface.name} — ${surfW} × ${surfH} mm`,
+    surfX + surfW / 2,
+    surfY + surfH / 2 + 1,
+    { align: 'center' }
+  );
+  doc.setFontSize(6.6);
+  doc.text(
+    `Diagonal check (TL↔BR & TR↔BL center-to-center): ${config.verificationDistancesMm.diagonalCenterSpanMm} mm`,
+    surfX + surfW / 2,
+    surfY + surfH / 2 + 6,
+    { align: 'center' }
+  );
+  doc.setFontSize(6.3);
+  doc.text(
+    'Align paper inside corner brackets. Keep all four markers and white quiet zones uncovered.',
+    surfX + surfW / 2,
+    surfY + surfH / 2 + 10.5,
+    { align: 'center' }
+  );
+
+  // Draw all 4 genuine vector ArUco markers at exact physical mm coordinates
+  for (const m of config.markers) {
+    const mx = offsetX + m.topLeftMm.xMm;
+    const my = offsetY + m.topLeftMm.yMm;
+    drawVectorArucoMarker(
+      doc,
+      config.dictionary,
+      m.id,
+      mx,
+      my,
+      m.outerSizeMm,
+      m.quietZoneMm
+    );
+
+    const isTop = m.corner === 'TL' || m.corner === 'TR';
+    const labelText = `${m.corner} · ID ${m.id} (${m.centerMm.xMm}, ${m.centerMm.yMm}) mm`;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(5.9);
+    doc.setTextColor(0, 0, 0);
+    const labelX = mx + m.outerSizeMm / 2;
+    const labelY = isTop ? my + m.outerSizeMm + m.quietZoneMm + 3.0 : my - m.quietZoneMm - 1.3;
+    doc.text(labelText, labelX, labelY, { align: 'center' });
+  }
+
+  // Physical verification ruler below the assembled frame
+  const rulerY = offsetY + boardH + 12;
+  drawVerificationRuler(doc, marginMm, rulerY, 100);
+
+  // Footer
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.2);
+  doc.setTextColor(60, 60, 60);
+  doc.text(
+    `Marker outer size: ${config.markerOuterSizeMm} mm  |  Quiet zone: ${config.quietZoneMm} mm  |  Paper gap: ${config.markerOffsetFromSurfaceMm} mm  |  Page 1 of 2 (1:1 Full-Size Assembled Board)`,
+    marginMm,
+    pageH - 7.5
+  );
+  doc.text(
+    config.projectId ? `Legacy Project: ${config.projectId}` : 'Reusable Physical Board',
+    pageW - marginMm,
+    pageH - 7.5,
+    { align: 'right' }
+  );
+}
+
+/**
  * Render Page 2: Assembly diagram (NOT TO SCALE), coordinate specifications table,
  * squareness diagonal check, and printing/mounting instructions.
  */
-function renderAssemblyAndSpecsPage2(doc: jsPDF, config: ArRegistrationConfig): void {
+function renderAssemblyAndSpecsPage2(
+  doc: jsPDF,
+  config: ArRegistrationConfig,
+  exportFormat: PdfExportFormat = 'a4-sheet'
+): void {
   doc.addPage([A4_SHEET_MM.widthMm, A4_SHEET_MM.heightMm], 'portrait');
 
   const margin = A4_PRINT_MARGIN_MM;
@@ -780,14 +972,20 @@ function renderAssemblyAndSpecsPage2(doc: jsPDF, config: ArRegistrationConfig): 
   doc.line(margin, curY, margin + contentW, curY);
   curY += 5.5;
 
+  const isAssembledExport = exportFormat === 'assembled-board';
+  const assembledPage = isAssembledExport
+    ? computeAssembledPdfPageSizeMm(config.boardBoundsMm)
+    : null;
   const instructions = [
-    '1. Print Page 1 only at 100% / Actual Size on A4 (210 × 297 mm) matte white paper. Disable "Fit to Page", "Shrink to Fit", and borderless scaling.',
+    assembledPage
+      ? `1. Print Page 1 only at 100% / Actual Size on a sheet large enough for the full assembled frame (${assembledPage.widthMm} × ${assembledPage.heightMm} mm, e.g., wide-format/print-shop paper). Disable "Fit to Page", "Shrink to Fit", and borderless scaling.`
+      : '1. Print Page 1 only at 100% / Actual Size on A4 (210 × 297 mm) matte white paper. Disable "Fit to Page", "Shrink to Fit", and borderless scaling.',
     '2. Verify print scale immediately: measure the 100 mm verification bar at the bottom of Page 1 with a ruler. It must read exactly 100 mm (±0.5 mm).',
     '3. Avoid glossy paper or laminating film over the markers; glare reduces camera detection accuracy in future AR tracking sessions.',
-    config.layoutMode === 'integrated-frame'
+    isAssembledExport || config.layoutMode === 'integrated-frame'
       ? '4. Mount Page 1 flat onto a rigid backing board (foam core, hardboard, or thick cardboard) so the plane stays strictly flat and uncurled.'
       : '4. Cut out all 4 corner tabs cleanly along the outer dashed lines. Do NOT trim into the white quiet zone surrounding each black square.',
-    config.layoutMode === 'integrated-frame'
+    isAssembledExport || config.layoutMode === 'integrated-frame'
       ? '5. Secure your drawing paper inside the dashed placement box using low-tack tape or clips kept outside the marker quiet zones.'
       : `5. Lay your drawing paper flat on a rigid backing board. Align each tab's ● corner mark to its matching paper corner (${config.markerOffsetFromSurfaceMm} mm gap) and tape tabs flat to the backing board.`,
     `6. Check frame squareness with a ruler: both diagonals (TL↔BR and TR↔BL center-to-center) must measure ${config.verificationDistancesMm.diagonalCenterSpanMm} mm.`,
@@ -973,11 +1171,155 @@ export function generateBoardPdfDocument(
 }
 
 /**
+ * Compute custom sheet dimensions (mm) for a 1:1 full-size assembled board PDF.
+ * Ensures comfortable outer margins, header space, 100 mm ruler space, and a
+ * minimum width so the header and 100 mm scale bar never clip on compact boards.
+ */
+export function computeAssembledPdfPageSizeMm(boardBoundsMm: {
+  widthMm: number;
+  heightMm: number;
+}): { widthMm: number; heightMm: number; marginMm: number; headerHeightMm: number } {
+  const marginMm = 14;
+  const headerHeightMm = 30;
+  const footerAndRulerMm = 26;
+  const minWidthForHeaderAndRuler = 210; // A4 width minimum so 100mm ruler & text fit cleanly
+  const widthMm = roundMm(Math.max(minWidthForHeaderAndRuler, boardBoundsMm.widthMm + marginMm * 2));
+  const heightMm = roundMm(Math.max(297, headerHeightMm + 6 + boardBoundsMm.heightMm + footerAndRulerMm));
+  return { widthMm, heightMm, marginMm, headerHeightMm };
+}
+
+/**
+ * Generate a safe, clean filename for a full-size 1:1 assembled board PDF.
+ */
+export function buildAssembledBoardPdfFilename(board: ArRegistrationBoard): string {
+  const safeBoard = board.boardId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const safePaper = board.referenceSurfaceMm.presetId.toLowerCase();
+  return `paint-breakdown-ar-board-${safeBoard}-${safePaper}-assembled-1to1.pdf`;
+}
+
+/**
+ * Generate a safe, clean filename for a legacy config's full-size assembled board PDF.
+ */
+export function buildAssembledRegistrationPdfFilename(config: ArRegistrationConfig): string {
+  const safeBoard = config.boardId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const safePaper = config.drawingSurface.presetId.toLowerCase();
+  return `paint-breakdown-ar-${safeBoard}-${safePaper}-assembled-1to1.pdf`;
+}
+
+/**
+ * Core generator for a full-size 1:1 assembled board PDF (Page 1 = full board, Page 2 = A4 blueprint).
+ */
+function buildAssembledPdf(
+  printable: ArRegistrationConfig,
+  filename: string,
+  title: string,
+  subject: string,
+  creationDateIso?: string
+): PdfGenerationResult {
+  const { widthMm, heightMm, marginMm, headerHeightMm } = computeAssembledPdfPageSizeMm(
+    printable.boardBoundsMm
+  );
+  const orientation = widthMm > heightMm ? 'landscape' : 'portrait';
+  // jsPDF swaps format dimensions when orientation === 'landscape' and format[0] > format[1] in some versions;
+  // passing [min, max] with explicit orientation guarantees exact page width & height.
+  const shortSide = Math.min(widthMm, heightMm);
+  const longSide = Math.max(widthMm, heightMm);
+
+  const doc = new jsPDF({
+    orientation,
+    unit: 'mm',
+    format: [shortSide, longSide],
+    compress: true,
+  });
+
+  doc.setProperties({
+    title,
+    subject,
+    creator: 'Paint Breakdown',
+  });
+
+  if (creationDateIso) {
+    const creationDate = new Date(creationDateIso);
+    if (!Number.isNaN(creationDate.getTime())) {
+      doc.setCreationDate(creationDate);
+    }
+  }
+
+  const pageWidthMm = roundMm(doc.internal.pageSize.getWidth());
+  const pageHeightMm = roundMm(doc.internal.pageSize.getHeight());
+
+  renderAssembledBoardPage1(doc, printable, pageWidthMm, pageHeightMm, marginMm, headerHeightMm);
+  renderAssemblyAndSpecsPage2(doc, printable, 'assembled-board');
+
+  return {
+    doc,
+    filename,
+    pageCount: doc.getNumberOfPages(),
+    pageWidthMm,
+    pageHeightMm,
+    layoutMode: printable.layoutMode,
+    exportFormat: 'assembled-board',
+  };
+}
+
+/**
+ * Generate the full-size 1:1 assembled board PDF for a reusable physical registration board.
+ * Page 1 is sized strictly to the board's true physical mm dimensions (never scaled down).
+ */
+export function generateAssembledBoardPdfDocument(
+  board: ArRegistrationBoard
+): PdfGenerationResult {
+  const validation = validateBoard(board);
+  if (!validation.valid) {
+    throw new Error(
+      `Cannot generate assembled board PDF: ${validation.errors.map((e) => e.message).join(' ')}`
+    );
+  }
+
+  const printable = boardToPrintableConfig(board);
+  return buildAssembledPdf(
+    printable,
+    buildAssembledBoardPdfFilename(board),
+    `Paint Breakdown AR Assembled Board — ${board.name} (${board.boardId})`,
+    `ArUco ${board.dictionary} full-size 1:1 assembled registration board`,
+    board.createdAt
+  );
+}
+
+/**
+ * Generate the full-size 1:1 assembled board PDF for a legacy Stage 1 registration config.
+ */
+export function generateAssembledRegistrationPdfDocument(
+  config: ArRegistrationConfig
+): PdfGenerationResult {
+  const validation = validateRegistrationConfig(config);
+  if (!validation.valid) {
+    throw new Error(
+      `Cannot generate assembled board PDF: ${validation.errors.map((e) => e.message).join(' ')}`
+    );
+  }
+
+  return buildAssembledPdf(
+    config,
+    buildAssembledRegistrationPdfFilename(config),
+    `Paint Breakdown AR Assembled Board — ${config.boardId}`,
+    `ArUco ${config.dictionary} full-size 1:1 assembled registration board`,
+    config.createdAt
+  );
+}
+
+/**
  * Generate and download the printable A4 PDF for a reusable physical registration board.
  */
-export function downloadBoardPdf(board: ArRegistrationBoard): PdfDownloadResult {
+export function downloadBoardPdf(
+  board: ArRegistrationBoard,
+  exportFormat: PdfExportFormat = 'a4-sheet'
+): PdfDownloadResult {
   try {
-    const result = generateBoardPdfDocument(board);
+    const result =
+      exportFormat === 'assembled-board'
+        ? generateAssembledBoardPdfDocument(board)
+        : generateBoardPdfDocument(board);
     result.doc.save(result.filename);
     return {
       ok: true,
@@ -988,7 +1330,7 @@ export function downloadBoardPdf(board: ArRegistrationBoard): PdfDownloadResult 
       ok: false,
       error:
         err?.message ||
-        'Could not generate the printable A4 PDF. Please check board dimensions and try again.',
+        'Could not generate the printable PDF. Please check board dimensions and try again.',
     };
   }
 }
@@ -998,10 +1340,14 @@ export function downloadBoardPdf(board: ArRegistrationBoard): PdfDownloadResult 
  * for a legacy Stage 1 `ArRegistrationConfig` with graceful error handling.
  */
 export function downloadRegistrationPdf(
-  config: ArRegistrationConfig
+  config: ArRegistrationConfig,
+  exportFormat: PdfExportFormat = 'a4-sheet'
 ): PdfDownloadResult {
   try {
-    const result = generateRegistrationPdfDocument(config);
+    const result =
+      exportFormat === 'assembled-board'
+        ? generateAssembledRegistrationPdfDocument(config)
+        : generateRegistrationPdfDocument(config);
     result.doc.save(result.filename);
     return {
       ok: true,
@@ -1012,7 +1358,7 @@ export function downloadRegistrationPdf(
       ok: false,
       error:
         err?.message ||
-        'Could not generate the printable A4 PDF. Please check your dimensions and try again.',
+        'Could not generate the printable PDF. Please check your dimensions and try again.',
     };
   }
 }

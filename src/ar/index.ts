@@ -16,3 +16,5 @@ export * from './cameraService';
 export * from './markerDetectionService';
 export * from './diagnosticsTypes';
 export * from './diagnosticsService';
+export * from './homographyTypes';
+export * from './homographyService';

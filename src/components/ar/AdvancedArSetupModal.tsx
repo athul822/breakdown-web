@@ -23,6 +23,8 @@ import {
   AtomicBoardRequest,
   PAPER_SIZE_PRESETS,
   canFitIntegratedOnA4,
+  PdfExportFormat,
+  computeAssembledPdfPageSizeMm,
   computeBoardBounds,
   computeBoardGapMm,
   computeBoardInteriorClearArea,
@@ -547,14 +549,24 @@ export default function AdvancedArSetupModal({
     }
   };
 
-  const handleDownloadSelectedBoardPdf = () => {
+  const handleDownloadSelectedBoardPdf = (explicitFormat?: PdfExportFormat) => {
     setStatusMessage(null);
+    const targetFormat: PdfExportFormat =
+      explicitFormat ?? (previewMode === 'board' ? 'assembled-board' : 'a4-sheet');
+    const activeBounds = selectedBoard?.boardBoundsMm ?? legacyRegistration?.boardBoundsMm;
+    const assembledSize =
+      targetFormat === 'assembled-board' && activeBounds
+        ? computeAssembledPdfPageSizeMm(activeBounds)
+        : null;
+
     if (selectedBoard) {
-      const result = downloadBoardPdf(selectedBoard);
+      const result = downloadBoardPdf(selectedBoard, targetFormat);
       if (result.ok) {
         setStatusMessage({
           type: 'success',
-          text: `Downloaded ${result.filename}. Print Page 1 at 100% / Actual Size.`,
+          text: assembledSize
+            ? `Downloaded ${result.filename} (full-size 1:1 Assembled Board, ${assembledSize.widthMm} × ${assembledSize.heightMm} mm). Print Page 1 at 100% / Actual Size.`
+            : `Downloaded ${result.filename} (A4 print sheet). Print Page 1 at 100% / Actual Size.`,
         });
       } else {
         setStatusMessage({
@@ -566,11 +578,13 @@ export default function AdvancedArSetupModal({
     }
 
     if (legacyRegistration) {
-      const result = downloadRegistrationPdf(legacyRegistration);
+      const result = downloadRegistrationPdf(legacyRegistration, targetFormat);
       if (result.ok) {
         setStatusMessage({
           type: 'success',
-          text: `Reprinted legacy sheet ${result.filename}. Print Page 1 at 100% / Actual Size.`,
+          text: assembledSize
+            ? `Downloaded legacy assembled board ${result.filename} (${assembledSize.widthMm} × ${assembledSize.heightMm} mm). Print Page 1 at 100% / Actual Size.`
+            : `Reprinted legacy A4 sheet ${result.filename}. Print Page 1 at 100% / Actual Size.`,
         });
       } else {
         setStatusMessage({
@@ -584,9 +598,29 @@ export default function AdvancedArSetupModal({
   const canPreviewLegacy = !selectedBoard && Boolean(legacyRegistration);
 
   if (showCameraScreen && selectedBoard) {
+    const activeSurface =
+      calibrationFit?.fitsInsideBoard
+        ? calibrationFit.drawingSurface
+        : savedCalibration?.boardId === selectedBoard.boardId
+        ? savedCalibration.drawingSurface
+        : selectedBoard.referenceSurfaceMm;
+    const activeSurfaceSource =
+      savedCalibration?.boardId === selectedBoard.boardId &&
+      (!calibrationFit ||
+        (calibrationFit.drawingSurface.widthMm === savedCalibration.drawingSurface.widthMm &&
+          calibrationFit.drawingSurface.heightMm === savedCalibration.drawingSurface.heightMm &&
+          calibrationFit.drawingSurface.positionMm.xMm === savedCalibration.drawingSurface.positionMm.xMm &&
+          calibrationFit.drawingSurface.positionMm.yMm === savedCalibration.drawingSurface.positionMm.yMm))
+        ? 'project-calibration'
+        : calibrationFit?.fitsInsideBoard
+        ? 'editor-preview'
+        : 'board-reference';
+
     return (
       <OverheadCameraScreen
         board={selectedBoard}
+        drawingSurface={activeSurface}
+        paperSurfaceSource={activeSurfaceSource}
         projectName={workingProject?.name ?? null}
         onBack={() => setShowCameraScreen(false)}
         onClose={() => {
@@ -1087,11 +1121,15 @@ export default function AdvancedArSetupModal({
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={handleDownloadSelectedBoardPdf}
+                          onClick={() => handleDownloadSelectedBoardPdf()}
                           className="flex-1 flex items-center justify-center gap-2 py-2 px-3 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-100 font-semibold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
                         >
                           <Download className="w-3.5 h-3.5 text-amber-500" />
-                          <span>Download / Reprint PDF</span>
+                          <span>
+                            {previewMode === 'board'
+                              ? 'Download Assembled Board PDF'
+                              : 'Download A4 Sheet PDF'}
+                          </span>
                         </button>
                         <button
                           type="button"
@@ -1105,6 +1143,35 @@ export default function AdvancedArSetupModal({
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                           <span>Delete</span>
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadSelectedBoardPdf('assembled-board')}
+                          className={`flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-[11px] font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                            previewMode === 'board'
+                              ? 'bg-slate-800/80 border-amber-500/50 text-amber-300'
+                              : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                          }`}
+                          title="Download full-size 1:1 assembled rigid board PDF"
+                        >
+                          <Download className="w-3 h-3 shrink-0" />
+                          <span>Assembled PDF (1:1)</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadSelectedBoardPdf('a4-sheet')}
+                          className={`flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-[11px] font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                            previewMode === 'sheet'
+                              ? 'bg-slate-800/80 border-amber-500/50 text-amber-300'
+                              : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                          }`}
+                          title="Download standard A4 printable sheet PDF"
+                        >
+                          <Download className="w-3 h-3 shrink-0" />
+                          <span>A4 Sheet PDF</span>
                         </button>
                       </div>
                     </div>
@@ -1175,14 +1242,38 @@ export default function AdvancedArSetupModal({
                 )}
 
                 {!selectedBoard && legacyRegistration && !showCreateBoard && (
-                  <button
-                    type="button"
-                    onClick={handleDownloadSelectedBoardPdf}
-                    className="w-full flex items-center justify-center gap-2 py-2 px-4 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-100 font-semibold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5 text-amber-500" />
-                    <span>Reprint Legacy Sheet ({legacyRegistration.boardId})</span>
-                  </button>
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadSelectedBoardPdf()}
+                      className="w-full flex items-center justify-center gap-2 py-2 px-4 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-100 font-semibold text-xs rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5 text-amber-500" />
+                      <span>
+                        {previewMode === 'board'
+                          ? `Download Assembled Board PDF (${legacyRegistration.boardId})`
+                          : `Reprint Legacy A4 Sheet (${legacyRegistration.boardId})`}
+                      </span>
+                    </button>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadSelectedBoardPdf('assembled-board')}
+                        className="flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-[11px] font-medium rounded-lg border bg-slate-950/70 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Download className="w-3 h-3 shrink-0" />
+                        <span>Assembled PDF (1:1)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadSelectedBoardPdf('a4-sheet')}
+                        className="flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-[11px] font-medium rounded-lg border bg-slate-950/70 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Download className="w-3 h-3 shrink-0" />
+                        <span>A4 Sheet PDF</span>
+                      </button>
+                    </div>
+                  </div>
                 )}
               </section>
 
@@ -1374,14 +1465,31 @@ export default function AdvancedArSetupModal({
                       <span>Printing &amp; Physical Placement Instructions</span>
                     </h4>
                     <ol className="text-xs text-slate-300 space-y-1.5 list-decimal list-inside leading-relaxed">
-                      <li>
-                        <strong className="text-slate-100">Print at 100% / Actual Size</strong> on A4 matte white paper. Disable &ldquo;Fit to Page&rdquo;, &ldquo;Shrink to Fit&rdquo;, or borderless scaling.
-                      </li>
+                      {previewMode === 'board' ? (
+                        <li>
+                          <strong className="text-slate-100">Assembled Board PDF (1:1 full size):</strong> Page 1 uses a custom{' '}
+                          <span className="font-mono text-amber-400">
+                            {(() => {
+                              const bounds =
+                                selectedBoard?.boardBoundsMm ?? legacyRegistration?.boardBoundsMm;
+                              if (!bounds) return '';
+                              const sz = computeAssembledPdfPageSizeMm(bounds);
+                              return `${sz.widthMm} × ${sz.heightMm} mm`;
+                            })()}
+                          </span>{' '}
+                          sheet so all four markers stay at true 1:1 scale for large-format/print-shop printing. Switch to <strong className="text-slate-100">A4 Page 1</strong> for home A4 printing.
+                        </li>
+                      ) : (
+                        <li>
+                          <strong className="text-slate-100">Print at 100% / Actual Size</strong> on A4 matte white paper. Disable &ldquo;Fit to Page&rdquo;, &ldquo;Shrink to Fit&rdquo;, or borderless scaling.
+                        </li>
+                      )}
                       <li>
                         Measure the printed <span className="font-mono text-amber-400">100 mm</span> verification bar at the bottom of Page 1 with a physical ruler to confirm true 1:1 scale.
                       </li>
-                      {(selectedBoard?.layoutMode ?? legacyRegistration?.layoutMode) ===
-                      'integrated-frame' ? (
+                      {previewMode === 'board' ||
+                      (selectedBoard?.layoutMode ?? legacyRegistration?.layoutMode) ===
+                        'integrated-frame' ? (
                         <li>
                           Mount Page 1 flat onto a rigid backing board and secure your drawing paper inside the clear interior so all four outer markers and white quiet zones remain uncovered.
                         </li>

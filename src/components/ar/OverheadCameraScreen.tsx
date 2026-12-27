@@ -32,19 +32,31 @@ import {
   ArBoardDetectionController,
   ArDetectionDiagnosticsRecorder,
   ArRegistrationBoard,
+  BoardAlignmentDiagnostics,
   BoardDetectionResult,
   BoardDetectionStatus,
   CameraService,
   CameraServiceState,
   DEFAULT_DETECTION_LOOP_CONFIG,
   DiagnosticCameraMetadataInput,
+  DrawingSurfaceGeometry,
   MarkerCornerId,
+  PaperSurfaceSource,
+  buildAlignmentCacheSignature,
+  computeBoardAlignment,
+  computeVideoDisplayRect,
+  mapImagePointToDisplay,
 } from '../../ar';
+import AlignmentStatusSection from './AlignmentStatusSection';
 import DiagnosticsPanel from './DiagnosticsPanel';
 
 interface OverheadCameraScreenProps {
   /** The saved reusable physical registration board to recognise. */
   board: ArRegistrationBoard;
+  /** Physical drawing paper geometry in board mm (falls back to board.referenceSurfaceMm). */
+  drawingSurface?: DrawingSurfaceGeometry | null;
+  /** Where the active drawing surface geometry originated. */
+  paperSurfaceSource?: PaperSurfaceSource;
   /** Optional project name for studio workflow context. */
   projectName?: string | null;
   /** Return to the Advanced AR setup screen (stops camera cleanly). */
@@ -175,48 +187,100 @@ function getCameraOrDetectionStatusMeta(
 }
 
 /**
- * Compute the rendered pixel rectangle of an `object-contain` video inside its container
- * so canvas overlays align accurately with the live video pixels regardless of aspect ratio.
+ * Draw the projected physical paper boundary quadrilateral and four distinguishable
+ * corner indicators (`P-TL`, `P-TR`, `P-BR`, `P-BL`) on a separate layer above markers.
+ * Draws ONLY when homography is valid for the current live frame.
  */
-function computeContainedVideoRect(
-  containerW: number,
-  containerH: number,
-  videoW: number,
-  videoH: number
-): { offsetX: number; offsetY: number; renderW: number; renderH: number } {
-  if (containerW <= 0 || containerH <= 0 || videoW <= 0 || videoH <= 0) {
-    return { offsetX: 0, offsetY: 0, renderW: containerW, renderH: containerH };
+function drawPaperAlignmentOverlay(
+  ctx: CanvasRenderingContext2D,
+  alignment: BoardAlignmentDiagnostics | null,
+  mapPt: (x: number, y: number) => { x: number; y: number }
+): void {
+  if (!alignment || !alignment.valid || !alignment.paperCornersImagePx) return;
+
+  const isLocked = alignment.status === 'valid';
+  const strokeColor = isLocked ? '#38bdf8' : '#fbbf24';
+  const fillColor = isLocked
+    ? 'rgba(56, 189, 248, 0.14)'
+    : 'rgba(251, 191, 36, 0.09)';
+
+  const pts = alignment.paperCornersImagePx.map((c) => mapPt(c.imagePx.x, c.imagePx.y));
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  ctx.lineTo(pts[1].x, pts[1].y);
+  ctx.lineTo(pts[2].x, pts[2].y);
+  ctx.lineTo(pts[3].x, pts[3].y);
+  ctx.closePath();
+  ctx.fillStyle = fillColor;
+  ctx.fill();
+  ctx.lineWidth = isLocked ? 2.5 : 2;
+  ctx.setLineDash(isLocked ? [] : [8, 5]);
+  ctx.strokeStyle = strokeColor;
+  ctx.stroke();
+
+  // Four distinguishable diamond corner indicators (distinct from circular marker dots)
+  ctx.setLineDash([]);
+  ctx.font = 'bold 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textBaseline = 'middle';
+
+  for (let i = 0; i < 4; i++) {
+    const p = pts[i];
+    const cornerId = alignment.paperCornersImagePx[i].corner;
+    const r = 6;
+
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y - r);
+    ctx.lineTo(p.x + r, p.y);
+    ctx.lineTo(p.x, p.y + r);
+    ctx.lineTo(p.x - r, p.y);
+    ctx.closePath();
+    ctx.fillStyle = '#082f49';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = strokeColor;
+    ctx.stroke();
+
+    const tag = `P-${cornerId}`;
+    const textW = ctx.measureText(tag).width;
+    const badgeW = textW + 8;
+    const badgeH = 16;
+    // Offset label gently inward/outward using centroid vector so labels stay clear of edges
+    const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4;
+    const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
+    const dx = cx - p.x;
+    const dy = cy - p.y;
+    const dLen = Math.hypot(dx, dy) || 1;
+    const lx = p.x + (dx / dLen) * 20;
+    const ly = p.y + (dy / dLen) * 18;
+
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.9)';
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(lx - badgeW / 2, ly - badgeH / 2, badgeW, badgeH, 3);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = strokeColor;
+    ctx.textAlign = 'center';
+    ctx.fillText(tag, lx, ly + 0.5);
   }
-  const containerAspect = containerW / containerH;
-  const videoAspect = videoW / videoH;
-  if (videoAspect > containerAspect) {
-    const renderW = containerW;
-    const renderH = containerW / videoAspect;
-    return {
-      offsetX: 0,
-      offsetY: (containerH - renderH) / 2,
-      renderW,
-      renderH,
-    };
-  }
-  const renderH = containerH;
-  const renderW = containerH * videoAspect;
-  return {
-    offsetX: (containerW - renderW) / 2,
-    offsetY: 0,
-    renderW,
-    renderH,
-  };
+  ctx.restore();
 }
 
 /**
  * Render marker outlines, semantic corner labels (TL/TR/BR/BL), rotation anchor dots,
- * and unknown-marker warnings directly onto the overlay canvas — outside React state.
+ * unknown-marker warnings, and (separately) the Stage 2B.1 projected paper boundary
+ * directly onto the overlay canvas — outside React state.
  */
 function drawDetectionOverlay(
   canvas: HTMLCanvasElement,
   video: HTMLVideoElement,
-  result: BoardDetectionResult | null
+  result: BoardDetectionResult | null,
+  alignment: BoardAlignmentDiagnostics | null,
+  showPaperOverlay: boolean
 ): void {
   const rect = canvas.getBoundingClientRect();
   const cssW = Math.max(1, Math.round(rect.width));
@@ -238,14 +302,19 @@ function drawDetectionOverlay(
 
   if (!result || video.videoWidth <= 0 || video.videoHeight <= 0) return;
 
-  const fit = computeContainedVideoRect(cssW, cssH, result.frameWidth, result.frameHeight);
-  const sx = fit.renderW / result.frameWidth;
-  const sy = fit.renderH / result.frameHeight;
+  const displayRect = computeVideoDisplayRect(
+    cssW,
+    cssH,
+    result.frameWidth,
+    result.frameHeight,
+    'contain'
+  );
+  const mapPt = (x: number, y: number) => mapImagePointToDisplay({ x, y }, displayRect);
 
-  const mapPt = (x: number, y: number) => ({
-    x: fit.offsetX + x * sx,
-    y: fit.offsetY + y * sy,
-  });
+  // 0. Draw Stage 2B.1 projected paper boundary layer beneath marker badges
+  if (showPaperOverlay) {
+    drawPaperAlignmentOverlay(ctx, alignment, mapPt);
+  }
 
   // 1. Draw subtle dashed connecting frame when all 4 matched board markers are present
   if (result.detectedMarkers.length === 4) {
@@ -405,16 +474,29 @@ function buildResultUiSignature(r: BoardDetectionResult): string {
 
 export default function OverheadCameraScreen({
   board,
+  drawingSurface,
+  paperSurfaceSource = 'board-reference',
   projectName,
   onBack,
   onClose,
 }: OverheadCameraScreenProps) {
+  const activeSurface = drawingSurface ?? board.referenceSurfaceMm;
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cameraServiceRef = useRef<CameraService | null>(null);
   const controllerRef = useRef<ArBoardDetectionController | null>(null);
   const recorderRef = useRef<ArDetectionDiagnosticsRecorder | null>(null);
   const latestResultRef = useRef<BoardDetectionResult | null>(null);
+  const latestAlignmentRef = useRef<BoardAlignmentDiagnostics | null>(null);
+  const alignmentCacheRef = useRef<{
+    sig: string;
+    alignment: BoardAlignmentDiagnostics;
+  } | null>(null);
+  const activeBoardRef = useRef<ArRegistrationBoard>(board);
+  const activeSurfaceRef = useRef<DrawingSurfaceGeometry>(activeSurface);
+  const activeSurfaceSourceRef = useRef<PaperSurfaceSource>(paperSurfaceSource);
+  const showPaperOverlayRef = useRef<boolean>(true);
   const lastUiSignatureRef = useRef<string>('');
   const lastUiPushMsRef = useRef<number>(0);
   const [diagSyncKey, setDiagSyncKey] = useState<string>('');
@@ -430,6 +512,8 @@ export default function OverheadCameraScreen({
   });
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [uiResult, setUiResult] = useState<BoardDetectionResult | null>(null);
+  const [uiAlignment, setUiAlignment] = useState<BoardAlignmentDiagnostics | null>(null);
+  const [showPaperOverlay, setShowPaperOverlay] = useState<boolean>(true);
   const [detectorError, setDetectorError] = useState<string | null>(null);
   const [isPaused, setIsPaused] = useState<boolean>(false);
   const [targetFps, setTargetFps] = useState<number>(DEFAULT_DETECTION_LOOP_CONFIG.targetFps);
@@ -471,20 +555,53 @@ export default function OverheadCameraScreen({
           // O(1) diagnostic recording strictly outside React render cycle
           recorderRef.current?.recordFrame(result);
 
+          // Stage 2B.1 homography & paper boundary projection (cached when detection is unchanged)
+          const alignSig = buildAlignmentCacheSignature(
+            activeBoardRef.current,
+            activeSurfaceRef.current,
+            result
+          );
+          let alignment: BoardAlignmentDiagnostics;
+          if (alignmentCacheRef.current && alignmentCacheRef.current.sig === alignSig) {
+            alignment = {
+              ...alignmentCacheRef.current.alignment,
+              updateState: 'cached',
+            };
+          } else {
+            alignment = computeBoardAlignment({
+              board: activeBoardRef.current,
+              drawingSurface: activeSurfaceRef.current,
+              paperSurfaceSource: activeSurfaceSourceRef.current,
+              detection: result,
+              requireLiveFourMarkers: true,
+            });
+            alignmentCacheRef.current = { sig: alignSig, alignment };
+          }
+          latestAlignmentRef.current = alignment;
+
           // Draw overlay immediately via refs without triggering React re-renders
           const video = videoRef.current;
           const canvas = overlayCanvasRef.current;
           if (video && canvas) {
-            drawDetectionOverlay(canvas, video, result);
+            drawDetectionOverlay(
+              canvas,
+              video,
+              result,
+              alignment,
+              showPaperOverlayRef.current
+            );
           }
 
-          // Update React state only when semantic detection state changes or at max ~2 Hz
+          // Update React state only when semantic detection/alignment state changes or at max ~2 Hz
           const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-          const sig = buildResultUiSignature(result);
+          const sig = `${buildResultUiSignature(result)}|aln:${alignment.status}:${
+            alignment.valid ? 1 : 0
+          }:${alignment.errorCode ?? ''}`;
           if (sig !== lastUiSignatureRef.current || now - lastUiPushMsRef.current >= 500) {
             lastUiSignatureRef.current = sig;
             lastUiPushMsRef.current = now;
             setUiResult(result);
+            setUiAlignment(alignment);
             if (!result.error) {
               setDetectorError(null);
             }
@@ -521,8 +638,11 @@ export default function OverheadCameraScreen({
         }
         controller.stop();
         latestResultRef.current = null;
+        latestAlignmentRef.current = null;
+        alignmentCacheRef.current = null;
         lastUiSignatureRef.current = '';
         setUiResult(null);
+        setUiAlignment(null);
         clearOverlay();
       }
     });
@@ -544,7 +664,31 @@ export default function OverheadCameraScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Keep controller & diagnostics recorder synced if caller changes the active board
+  // Keep controller, alignment refs & diagnostics recorder synced if caller changes the active board or surface
+  useEffect(() => {
+    activeBoardRef.current = board;
+    activeSurfaceRef.current = activeSurface;
+    activeSurfaceSourceRef.current = paperSurfaceSource;
+    alignmentCacheRef.current = null;
+    latestAlignmentRef.current = null;
+    setUiAlignment(null);
+  }, [board, activeSurface, paperSurfaceSource]);
+
+  useEffect(() => {
+    showPaperOverlayRef.current = showPaperOverlay;
+    const video = videoRef.current;
+    const canvas = overlayCanvasRef.current;
+    if (video && canvas && latestResultRef.current) {
+      drawDetectionOverlay(
+        canvas,
+        video,
+        latestResultRef.current,
+        latestAlignmentRef.current,
+        showPaperOverlay
+      );
+    }
+  }, [showPaperOverlay]);
+
   useEffect(() => {
     const controller = controllerRef.current;
     if (!controller) return;
@@ -553,7 +697,10 @@ export default function OverheadCameraScreen({
     setDiagSyncKey(`${board.boardId}:${Date.now()}`);
     lastUiSignatureRef.current = '';
     latestResultRef.current = null;
+    latestAlignmentRef.current = null;
+    alignmentCacheRef.current = null;
     setUiResult(null);
+    setUiAlignment(null);
     clearOverlay();
   }, [board, clearOverlay]);
 
@@ -577,7 +724,13 @@ export default function OverheadCameraScreen({
       const video = videoRef.current;
       const canvas = overlayCanvasRef.current;
       if (video && canvas && latestResultRef.current) {
-        drawDetectionOverlay(canvas, video, latestResultRef.current);
+        drawDetectionOverlay(
+          canvas,
+          video,
+          latestResultRef.current,
+          latestAlignmentRef.current,
+          showPaperOverlayRef.current
+        );
       }
     };
     window.addEventListener('resize', handleResize);
@@ -600,7 +753,10 @@ export default function OverheadCameraScreen({
     controllerRef.current?.resetStability();
     lastUiSignatureRef.current = '';
     latestResultRef.current = null;
+    latestAlignmentRef.current = null;
+    alignmentCacheRef.current = null;
     setUiResult(null);
+    setUiAlignment(null);
     clearOverlay();
     await cameraServiceRef.current.switchCamera(nextDeviceId);
   };
@@ -985,6 +1141,17 @@ export default function OverheadCameraScreen({
               </div>
             </div>
           </section>
+
+          {/* Stage 2B.1 Paper Alignment Preview & Homography Diagnostics */}
+          <AlignmentStatusSection
+            alignment={uiAlignment}
+            paperName={activeSurface.name}
+            paperWidthMm={activeSurface.widthMm}
+            paperHeightMm={activeSurface.heightMm}
+            paperSurfaceSource={paperSurfaceSource}
+            showPaperOverlay={showPaperOverlay}
+            onTogglePaperOverlay={() => setShowPaperOverlay((prev) => !prev)}
+          />
 
           {/* Stage 2A.2 Diagnostics & Report Export */}
           <DiagnosticsPanel
