@@ -41,18 +41,24 @@ import {
   DEFAULT_DETECTION_LOOP_CONFIG,
   DiagnosticCameraMetadataInput,
   DrawingSurfaceGeometry,
+  LiveMappingGeometrySnapshot,
   MarkerCornerId,
   PaperSurfaceSource,
   Point2DPx,
   ValidationTargetId,
   buildAlignmentCacheSignature,
+  buildCoordinateMappingDiagnostic,
+  buildVideoDisplayRectSnapshot,
   computeBoardAlignment,
+  computeRectDelta,
   computeVideoDisplayRect,
   createAlignmentValidationSession,
   mapClientPointToImagePx,
   mapImagePointToDisplay,
+  recordLatestMappingDiagnostic,
   recordValidationTap,
   selectValidationTarget,
+  snapshotClientRect,
   syncValidationSessionWithTracking,
   transformPoint,
 } from '../../ar';
@@ -1039,6 +1045,71 @@ export default function OverheadCameraScreen({
     []
   );
 
+  const getLiveMappingGeometry = useCallback((): LiveMappingGeometrySnapshot => {
+    const canvas = overlayCanvasRef.current;
+    const video = videoRef.current;
+    const latestAlignment = latestAlignmentRef.current;
+    const latestResult = latestResultRef.current;
+    const canvasRect = canvas ? snapshotClientRect(canvas.getBoundingClientRect()) : null;
+    const videoRect = video ? snapshotClientRect(video.getBoundingClientRect()) : null;
+    const videoNativeSize =
+      video && video.videoWidth > 0 && video.videoHeight > 0
+        ? { width: video.videoWidth, height: video.videoHeight }
+        : null;
+    const alignmentFrameSize =
+      latestAlignment && latestAlignment.frameWidth > 0 && latestAlignment.frameHeight > 0
+        ? { width: latestAlignment.frameWidth, height: latestAlignment.frameHeight }
+        : latestResult && latestResult.frameWidth > 0 && latestResult.frameHeight > 0
+        ? { width: latestResult.frameWidth, height: latestResult.frameHeight }
+        : null;
+    const frameW = alignmentFrameSize?.width ?? videoNativeSize?.width ?? 0;
+    const frameH = alignmentFrameSize?.height ?? videoNativeSize?.height ?? 0;
+    const rawDpr =
+      typeof window !== 'undefined' ? window.devicePixelRatio || 1 : null;
+    const overlayDrawDpr = rawDpr !== null ? Math.min(rawDpr, 2) : null;
+    const overlayDrawCssSize = canvasRect
+      ? {
+          width: Math.max(1, Math.round(canvasRect.width)),
+          height: Math.max(1, Math.round(canvasRect.height)),
+        }
+      : null;
+    const canvasBackingSize = canvas
+      ? { width: canvas.width, height: canvas.height }
+      : null;
+    const videoComputedObjectFit =
+      video && typeof window !== 'undefined'
+        ? window.getComputedStyle(video).objectFit || null
+        : null;
+    const displayRect =
+      canvasRect && frameW > 0 && frameH > 0
+        ? buildVideoDisplayRectSnapshot(
+            canvasRect.width,
+            canvasRect.height,
+            frameW,
+            frameH,
+            'contain'
+          )
+        : null;
+
+    return {
+      videoNativeSize,
+      alignmentFrameSize,
+      canvasRect,
+      videoRect,
+      videoVsCanvasRectDelta: computeRectDelta(videoRect, canvasRect),
+      canvasCssSize: canvasRect
+        ? { width: canvasRect.width, height: canvasRect.height }
+        : null,
+      overlayDrawCssSize,
+      canvasBackingSize,
+      devicePixelRatio: rawDpr,
+      overlayDrawDpr,
+      fitMode: 'contain',
+      videoComputedObjectFit,
+      displayRect,
+    };
+  }, []);
+
   const handleOverlayPointerUp = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>) => {
       const session = validationSessionRef.current;
@@ -1046,6 +1117,7 @@ export default function OverheadCameraScreen({
       if (e.pointerType === 'mouse' && e.button !== 0) return;
 
       const canvas = overlayCanvasRef.current;
+      const video = videoRef.current;
       const latestAlignment = latestAlignmentRef.current;
       const latestResult = latestResultRef.current;
       if (!canvas) return;
@@ -1053,6 +1125,21 @@ export default function OverheadCameraScreen({
       const frameW = latestAlignment?.frameWidth || latestResult?.frameWidth || 0;
       const frameH = latestAlignment?.frameHeight || latestResult?.frameHeight || 0;
       const rect = canvas.getBoundingClientRect();
+      const videoRect = video ? snapshotClientRect(video.getBoundingClientRect()) : null;
+      const rawDpr =
+        typeof window !== 'undefined' ? window.devicePixelRatio || 1 : null;
+      const overlayDrawDpr = rawDpr !== null ? Math.min(rawDpr, 2) : null;
+      const overlayDrawCssSize = {
+        width: Math.max(1, Math.round(rect.width)),
+        height: Math.max(1, Math.round(rect.height)),
+      };
+      const videoNativeSize = video
+        ? { width: video.videoWidth, height: video.videoHeight }
+        : null;
+      const videoComputedObjectFit =
+        video && typeof window !== 'undefined'
+          ? window.getComputedStyle(video).objectFit || null
+          : null;
 
       const mapped = mapClientPointToImagePx(
         e.clientX,
@@ -1062,7 +1149,32 @@ export default function OverheadCameraScreen({
         frameH,
         'contain'
       );
+
+      const mappingDiagnostic = buildCoordinateMappingDiagnostic({
+        clientX: e.clientX,
+        clientY: e.clientY,
+        canvasRect: {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+        },
+        videoRect,
+        videoNativeSize,
+        mappingFrameSize: { width: frameW, height: frameH },
+        overlayDrawCssSize,
+        canvasBackingSize: { width: canvas.width, height: canvas.height },
+        devicePixelRatio: rawDpr,
+        overlayDrawDpr,
+        fitMode: 'contain',
+        videoComputedObjectFit,
+        mappedResult: mapped,
+      });
+
       if (!mapped.ok) {
+        const updatedWithReject = recordLatestMappingDiagnostic(session, mappingDiagnostic);
+        validationSessionRef.current = updatedWithReject;
+        setValidationSession(updatedWithReject);
         setValidationTapFeedback({ type: 'error', text: mapped.message });
         return;
       }
@@ -1076,6 +1188,7 @@ export default function OverheadCameraScreen({
         {
           allowRetake,
           markerCentersPx: extractMarkerCenters(latestResult),
+          mappingDiagnostic,
         }
       );
 
@@ -1087,12 +1200,17 @@ export default function OverheadCameraScreen({
       setValidationSession(tapResult.session);
 
       if (!tapResult.ok) {
+        const updatedWithDiag = recordLatestMappingDiagnostic(
+          tapResult.session,
+          mappingDiagnostic
+        );
+        validationSessionRef.current = updatedWithDiag;
+        setValidationSession(updatedWithDiag);
         setValidationTapFeedback({ type: 'error', text: tapResult.message });
         return;
       }
 
       setValidationTapFeedback(null);
-      const video = videoRef.current;
       if (video && latestResult) {
         drawDetectionOverlay(
           canvas,
@@ -1235,9 +1353,9 @@ export default function OverheadCameraScreen({
       </header>
 
       {/* Main Workspace */}
-      <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden overscroll-contain">
         {/* Live Video Preview Area */}
-        <div className="relative flex-1 min-h-[320px] bg-black flex items-center justify-center overflow-hidden">
+        <div className="relative w-full h-[46vh] min-h-[260px] max-h-[480px] shrink-0 lg:shrink lg:flex-1 lg:h-auto lg:max-h-none lg:min-h-[320px] bg-black flex items-center justify-center overflow-hidden">
           <video
             ref={videoRef}
             autoPlay
@@ -1330,7 +1448,7 @@ export default function OverheadCameraScreen({
         </div>
 
         {/* Side Panel: Controls, Status & Corner Breakdown */}
-        <aside className="w-full lg:w-[360px] bg-slate-900 border-t lg:border-t-0 lg:border-l border-slate-800 overflow-y-auto p-5 space-y-5 shrink-0">
+        <aside className="w-full lg:w-[360px] lg:min-h-0 lg:h-full bg-slate-900 border-t lg:border-t-0 lg:border-l border-slate-800 lg:overflow-y-auto p-5 pb-10 lg:pb-5 space-y-5 shrink-0">
           {/* Primary Detection Status */}
           <section className={`rounded-xl border p-3.5 space-y-1.5 ${statusBorderClass}`}>
             <div className="flex items-start gap-2.5">
@@ -1508,6 +1626,7 @@ export default function OverheadCameraScreen({
             alignment={uiAlignment}
             session={validationSession}
             tapFeedback={validationTapFeedback}
+            getLiveMappingGeometry={getLiveMappingGeometry}
             onStartValidation={handleStartValidation}
             onCancelValidation={handleCancelValidation}
             onResetValidation={handleResetValidation}

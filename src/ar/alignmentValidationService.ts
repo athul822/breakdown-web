@@ -17,6 +17,9 @@ import {
   AlignmentValidationStats,
   BoardMovementCheckResult,
   BoardPoseBaseline,
+  ClientRectSnapshot,
+  CoordinateMappingDiagnostic,
+  TargetPredictionDiagnostic,
   ValidationHomographySnapshot,
   ValidationSessionOptions,
   ValidationTapResult,
@@ -24,6 +27,7 @@ import {
   ValidationTargetFraction,
   ValidationTargetId,
   ValidationTargetMeasurement,
+  VideoDisplayRectSnapshot,
 } from './alignmentValidationTypes';
 import { roundMm } from './geometry';
 import {
@@ -737,8 +741,256 @@ export function createAlignmentValidationSession(
     latestHomographySnapshot: null,
     cameraResolution: options.cameraResolution ? { ...options.cameraResolution } : null,
     devicePixelRatio: options.devicePixelRatio ?? null,
+    latestMappingDiagnostic: null,
     startedAt,
     completedAt: null,
+  };
+}
+
+/**
+ * Snapshot a DOMRect-like object into a plain serializable rectangle.
+ */
+export function snapshotClientRect(
+  rect: { left: number; top: number; width: number; height: number } | null | undefined
+): ClientRectSnapshot | null {
+  if (!rect) return null;
+  if (
+    !isFiniteNumber(rect.left) ||
+    !isFiniteNumber(rect.top) ||
+    !isFiniteNumber(rect.width) ||
+    !isFiniteNumber(rect.height)
+  ) {
+    return null;
+  }
+  return {
+    left: rect.left,
+    top: rect.top,
+    width: rect.width,
+    height: rect.height,
+  };
+}
+
+/**
+ * Compute `(videoRect - canvasRect)` in CSS pixels so any rendered geometry
+ * mismatch between `<video>` and overlay `<canvas>` is immediately visible.
+ */
+export function computeRectDelta(
+  videoRect: ClientRectSnapshot | null,
+  canvasRect: ClientRectSnapshot | null
+): ClientRectSnapshot | null {
+  if (!videoRect || !canvasRect) return null;
+  return {
+    left: videoRect.left - canvasRect.left,
+    top: videoRect.top - canvasRect.top,
+    width: videoRect.width - canvasRect.width,
+    height: videoRect.height - canvasRect.height,
+  };
+}
+
+/**
+ * Build a serializable video display rectangle snapshot from container & frame sizes.
+ */
+export function buildVideoDisplayRectSnapshot(
+  containerW: number,
+  containerH: number,
+  imageW: number,
+  imageH: number,
+  fitMode: VideoFitMode = 'contain'
+): VideoDisplayRectSnapshot | null {
+  if (
+    !isFinitePositive(containerW) ||
+    !isFinitePositive(containerH) ||
+    !isFinitePositive(imageW) ||
+    !isFinitePositive(imageH)
+  ) {
+    return null;
+  }
+  const r = computeVideoDisplayRect(containerW, containerH, imageW, imageH, fitMode);
+  return {
+    x: r.offsetX,
+    y: r.offsetY,
+    width: r.renderW,
+    height: r.renderH,
+    scaleX: r.scaleX,
+    scaleY: r.scaleY,
+    containerW: r.containerW,
+    containerH: r.containerH,
+    imageW: r.imageW,
+    imageH: r.imageH,
+    fitMode: r.fitMode,
+  };
+}
+
+/**
+ * Build a Stage 2B.1.2 diagnostic-only record capturing raw pointer inputs,
+ * rendered `<video>` and `<canvas>` bounding boxes, backing-store dimensions,
+ * DPR, fit mode, calculated video display rect, and mapped native image coords.
+ *
+ * Does NOT apply any correction or alter `mapClientPointToImagePx()`.
+ */
+export function buildCoordinateMappingDiagnostic(params: {
+  clientX: number;
+  clientY: number;
+  canvasRect: ClientRectSnapshot;
+  videoRect?: ClientRectSnapshot | null;
+  videoNativeSize?: { width: number; height: number } | null;
+  mappingFrameSize: { width: number; height: number };
+  overlayDrawCssSize?: { width: number; height: number } | null;
+  canvasBackingSize?: { width: number; height: number } | null;
+  devicePixelRatio?: number | null;
+  overlayDrawDpr?: number | null;
+  fitMode?: VideoFitMode;
+  videoComputedObjectFit?: string | null;
+  mappedResult: ReturnType<typeof mapClientPointToImagePx>;
+  capturedAt?: string;
+}): CoordinateMappingDiagnostic {
+  const fitMode = params.fitMode ?? 'contain';
+  const canvasRect = { ...params.canvasRect };
+  const videoRect = params.videoRect ? { ...params.videoRect } : null;
+  const displayRect = buildVideoDisplayRectSnapshot(
+    canvasRect.width,
+    canvasRect.height,
+    params.mappingFrameSize.width,
+    params.mappingFrameSize.height,
+    fitMode
+  );
+  const localCanvasCssPx: Point2DPx = {
+    x: params.clientX - canvasRect.left,
+    y: params.clientY - canvasRect.top,
+  };
+
+  return {
+    clientX: params.clientX,
+    clientY: params.clientY,
+    canvasRect,
+    localCanvasCssPx,
+    videoRect,
+    videoVsCanvasRectDelta: computeRectDelta(videoRect, canvasRect),
+    videoNativeSize: params.videoNativeSize ? { ...params.videoNativeSize } : null,
+    mappingFrameSize: { ...params.mappingFrameSize },
+    canvasCssSize: { width: canvasRect.width, height: canvasRect.height },
+    overlayDrawCssSize: params.overlayDrawCssSize ? { ...params.overlayDrawCssSize } : null,
+    canvasBackingSize: params.canvasBackingSize ? { ...params.canvasBackingSize } : null,
+    devicePixelRatio: params.devicePixelRatio ?? null,
+    overlayDrawDpr: params.overlayDrawDpr ?? null,
+    fitMode,
+    videoComputedObjectFit: params.videoComputedObjectFit ?? null,
+    displayRect,
+    mappingStatus: params.mappedResult.ok ? 'ok' : 'rejected',
+    rejectionReason: params.mappedResult.ok ? null : params.mappedResult.errorCode,
+    rejectionMessage: params.mappedResult.ok ? null : params.mappedResult.message,
+    mappedImagePx: params.mappedResult.ok ? { ...params.mappedResult.imagePx } : null,
+    capturedAt: params.capturedAt ?? new Date().toISOString(),
+  };
+}
+
+/**
+ * Build per-target prediction vs observation diagnostics in CSS px, native image
+ * px, and physical mm (no corrections applied).
+ */
+export function buildTargetPredictionDiagnostic(
+  target: ValidationTargetDefinition,
+  measurement: ValidationTargetMeasurement | null,
+  tapGeometry: CoordinateMappingDiagnostic | null
+): TargetPredictionDiagnostic {
+  if (!measurement) {
+    return {
+      targetId: target.id,
+      expectedPaperMm: { ...target.paperMm },
+      expectedBoardMm: { ...target.boardMm },
+      expectedImagePx: null,
+      predictedDisplayCssPx: null,
+      predictedOverlayDrawCssPx: null,
+      observedDisplayCssPx: null,
+      observedImagePx: null,
+      deltaCssPx: null,
+      deltaImagePx: null,
+      deltaMm: null,
+      tapGeometry: tapGeometry ?? null,
+    };
+  }
+
+  let predictedDisplayCssPx: Point2DPx | null = null;
+  let predictedOverlayDrawCssPx: Point2DPx | null = null;
+  const observedDisplayCssPx: Point2DPx | null = tapGeometry
+    ? { ...tapGeometry.localCanvasCssPx }
+    : null;
+
+  if (tapGeometry?.displayRect) {
+    const r = computeVideoDisplayRect(
+      tapGeometry.displayRect.containerW,
+      tapGeometry.displayRect.containerH,
+      tapGeometry.displayRect.imageW,
+      tapGeometry.displayRect.imageH,
+      tapGeometry.displayRect.fitMode
+    );
+    predictedDisplayCssPx = mapImagePointToDisplay(measurement.predictedImagePx, r);
+  }
+
+  if (
+    tapGeometry?.overlayDrawCssSize &&
+    isFinitePositive(tapGeometry.overlayDrawCssSize.width) &&
+    isFinitePositive(tapGeometry.overlayDrawCssSize.height) &&
+    isFinitePositive(tapGeometry.mappingFrameSize.width) &&
+    isFinitePositive(tapGeometry.mappingFrameSize.height)
+  ) {
+    const drawRect = computeVideoDisplayRect(
+      tapGeometry.overlayDrawCssSize.width,
+      tapGeometry.overlayDrawCssSize.height,
+      tapGeometry.mappingFrameSize.width,
+      tapGeometry.mappingFrameSize.height,
+      tapGeometry.fitMode
+    );
+    predictedOverlayDrawCssPx = mapImagePointToDisplay(measurement.predictedImagePx, drawRect);
+  }
+
+  const deltaCssPx =
+    observedDisplayCssPx && predictedDisplayCssPx
+      ? {
+          dx: observedDisplayCssPx.x - predictedDisplayCssPx.x,
+          dy: observedDisplayCssPx.y - predictedDisplayCssPx.y,
+          distance: Math.hypot(
+            observedDisplayCssPx.x - predictedDisplayCssPx.x,
+            observedDisplayCssPx.y - predictedDisplayCssPx.y
+          ),
+        }
+      : null;
+
+  return {
+    targetId: target.id,
+    expectedPaperMm: { ...measurement.expectedPaperMm },
+    expectedBoardMm: { ...measurement.expectedBoardMm },
+    expectedImagePx: { ...measurement.predictedImagePx },
+    predictedDisplayCssPx,
+    predictedOverlayDrawCssPx,
+    observedDisplayCssPx,
+    observedImagePx: { ...measurement.observedImagePx },
+    deltaCssPx,
+    deltaImagePx: {
+      dx: measurement.dxPx,
+      dy: measurement.dyPx,
+      distance: measurement.errorPx,
+    },
+    deltaMm: {
+      dxMm: measurement.dxMm,
+      dyMm: measurement.dyMm,
+      distanceMm: measurement.errorMm,
+    },
+    tapGeometry: tapGeometry ?? null,
+  };
+}
+
+/**
+ * Record the latest coordinate mapping diagnostic attempt on the session
+ * (including taps rejected in letterbox regions) without mutating measurements.
+ */
+export function recordLatestMappingDiagnostic(
+  session: AlignmentValidationSession,
+  diagnostic: CoordinateMappingDiagnostic
+): AlignmentValidationSession {
+  return {
+    ...session,
+    latestMappingDiagnostic: diagnostic,
   };
 }
 
@@ -903,6 +1155,8 @@ export function recordValidationTap(
     movementThresholdPx?: number;
     rotationThresholdDeg?: number;
     measuredAt?: string;
+    /** Stage 2B.1.2 diagnostic-only pointer & geometry snapshot for this tap. */
+    mappingDiagnostic?: CoordinateMappingDiagnostic | null;
   }
 ): ValidationTapResult {
   if (session.status === 'invalidated-board-moved') {
@@ -1001,9 +1255,20 @@ export function recordValidationTap(
     };
   }
 
+  const measurementWithDiag: ValidationTargetMeasurement = options?.mappingDiagnostic
+    ? {
+        ...evalResult.measurement,
+        mappingDiagnostic: buildTargetPredictionDiagnostic(
+          target,
+          evalResult.measurement,
+          options.mappingDiagnostic
+        ),
+      }
+    : evalResult.measurement;
+
   const nextMeasurements: Partial<Record<ValidationTargetId, ValidationTargetMeasurement>> = {
     ...session.measurements,
-    [targetId]: evalResult.measurement,
+    [targetId]: measurementWithDiag,
   };
   const nextActive = findNextUnmeasuredTarget(session.targets, nextMeasurements, targetId);
   const allComplete = nextActive === null;
@@ -1023,6 +1288,7 @@ export function recordValidationTap(
     peakMovementMm: peaks.peakMovementMm,
     peakMovementPx: peaks.peakMovementPx,
     latestHomographySnapshot: snapshotHomographyDiagnostics(alignment, nowIso),
+    latestMappingDiagnostic: options?.mappingDiagnostic ?? session.latestMappingDiagnostic ?? null,
     cameraResolution:
       alignment.frameWidth > 0 && alignment.frameHeight > 0
         ? { width: alignment.frameWidth, height: alignment.frameHeight }
@@ -1032,7 +1298,7 @@ export function recordValidationTap(
 
   return {
     ok: true,
-    measurement: evalResult.measurement,
+    measurement: measurementWithDiag,
     session: updatedSession,
   };
 }
@@ -1173,6 +1439,19 @@ export function buildAlignmentValidationReport(
       imageSpace: 'native-camera-image-pixels',
       errorDefinition:
         'Euclidean distance between expected board coordinate and inverse-homography transformed observed tap coordinate (mm)',
+    },
+    coordinateMappingDiagnostics: {
+      diagnosticVersion: '1.0',
+      description:
+        'Diagnostic-only snapshot of raw pointer inputs, rendered video/canvas bounding boxes, backing-store dimensions, DPR, calculated display rectangles, and predicted-vs-observed deltas in CSS px, native image px, and physical mm. No correction or offset is applied.',
+      latestTapAttempt: session.latestMappingDiagnostic ?? null,
+      perTarget: session.targets.map((t) => {
+        const m = session.measurements[t.id] ?? null;
+        if (m?.mappingDiagnostic) {
+          return m.mappingDiagnostic;
+        }
+        return buildTargetPredictionDiagnostic(t, m, null);
+      }),
     },
   };
 }

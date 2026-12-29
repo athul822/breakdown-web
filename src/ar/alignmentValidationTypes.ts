@@ -87,6 +87,110 @@ export interface ValidationTargetMeasurement {
   measuredAt: string;
   /** 0 on initial capture; increments each time the target is explicitly retaken. */
   retakeCount: number;
+  /** Stage 2B.1.2 diagnostic snapshot captured at the moment of this tap. */
+  mappingDiagnostic?: TargetPredictionDiagnostic | null;
+}
+
+export interface ClientRectSnapshot {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface VideoDisplayRectSnapshot {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleX: number;
+  scaleY: number;
+  containerW: number;
+  containerH: number;
+  imageW: number;
+  imageH: number;
+  fitMode: 'contain' | 'cover';
+}
+
+export interface CoordinateMappingDiagnostic {
+  /** Raw DOM pointer event coordinates in CSS pixels. */
+  clientX: number;
+  clientY: number;
+  /** Overlay canvas getBoundingClientRect() in CSS pixels. */
+  canvasRect: ClientRectSnapshot;
+  /** Local pointer coordinates relative to canvas top-left in CSS pixels. */
+  localCanvasCssPx: Point2DPx;
+  /** Video element getBoundingClientRect() in CSS pixels (if available). */
+  videoRect: ClientRectSnapshot | null;
+  /** Delta between videoRect and canvasRect (video - canvas) in CSS pixels. */
+  videoVsCanvasRectDelta: ClientRectSnapshot | null;
+  /** Native `<video>` stream dimensions (`videoWidth` / `videoHeight`). */
+  videoNativeSize: { width: number; height: number } | null;
+  /** Frame dimensions passed into `mapClientPointToImagePx()`. */
+  mappingFrameSize: { width: number; height: number };
+  /** Overlay canvas CSS layout dimensions (`rect.width` / `rect.height`). */
+  canvasCssSize: { width: number; height: number };
+  /** Integer-rounded CSS dimensions used by `drawDetectionOverlay()`. */
+  overlayDrawCssSize: { width: number; height: number } | null;
+  /** Overlay canvas backing-store dimensions (`canvas.width` / `canvas.height`). */
+  canvasBackingSize: { width: number; height: number } | null;
+  /** Raw `window.devicePixelRatio` at tap time. */
+  devicePixelRatio: number | null;
+  /** Clamped DPR used by `drawDetectionOverlay()` (`Math.min(dpr, 2)`). */
+  overlayDrawDpr: number | null;
+  /** Active fit mode used for pointer mapping. */
+  fitMode: 'contain' | 'cover';
+  /** Computed CSS `object-fit` on the `<video>` element (if available). */
+  videoComputedObjectFit: string | null;
+  /** Calculated video display rectangle within the canvas container (CSS px). */
+  displayRect: VideoDisplayRectSnapshot | null;
+  /** Mapping outcome. */
+  mappingStatus: 'ok' | 'rejected';
+  rejectionReason: 'NON_FINITE_TAP' | 'OUTSIDE_VIDEO_FRAME' | null;
+  rejectionMessage: string | null;
+  /** Mapped native camera-image coordinates (null when rejected). */
+  mappedImagePx: Point2DPx | null;
+  /** ISO timestamp of this pointer event. */
+  capturedAt: string;
+}
+
+export interface TargetPredictionDiagnostic {
+  targetId: ValidationTargetId;
+  expectedPaperMm: Point2DMm;
+  expectedBoardMm: Point2DMm;
+  expectedImagePx: Point2DPx | null;
+  /** Forward-predicted crosshair position in display CSS px (using mapping displayRect). */
+  predictedDisplayCssPx: Point2DPx | null;
+  /** Forward-predicted crosshair position in display CSS px (using overlayDrawCssSize rounding). */
+  predictedOverlayDrawCssPx: Point2DPx | null;
+  /** Observed pointer position in local canvas CSS px. */
+  observedDisplayCssPx: Point2DPx | null;
+  /** Observed pointer position in native image px. */
+  observedImagePx: Point2DPx | null;
+  /** Observed minus predicted difference in CSS px. */
+  deltaCssPx: { dx: number; dy: number; distance: number } | null;
+  /** Observed minus predicted difference in native image px. */
+  deltaImagePx: { dx: number; dy: number; distance: number } | null;
+  /** Recovered minus expected difference in physical mm. */
+  deltaMm: { dxMm: number; dyMm: number; distanceMm: number } | null;
+  /** Full pointer & geometry snapshot captured for this tap. */
+  tapGeometry: CoordinateMappingDiagnostic | null;
+}
+
+export interface LiveMappingGeometrySnapshot {
+  videoNativeSize: { width: number; height: number } | null;
+  alignmentFrameSize: { width: number; height: number } | null;
+  canvasRect: ClientRectSnapshot | null;
+  videoRect: ClientRectSnapshot | null;
+  videoVsCanvasRectDelta: ClientRectSnapshot | null;
+  canvasCssSize: { width: number; height: number } | null;
+  overlayDrawCssSize: { width: number; height: number } | null;
+  canvasBackingSize: { width: number; height: number } | null;
+  devicePixelRatio: number | null;
+  overlayDrawDpr: number | null;
+  fitMode: 'contain' | 'cover';
+  videoComputedObjectFit: string | null;
+  displayRect: VideoDisplayRectSnapshot | null;
 }
 
 export interface AlignmentValidationStats {
@@ -186,6 +290,8 @@ export interface AlignmentValidationSession {
   latestHomographySnapshot: ValidationHomographySnapshot | null;
   cameraResolution: { width: number; height: number } | null;
   devicePixelRatio: number | null;
+  /** Latest pointer-to-image coordinate mapping attempt (including rejected letterbox taps). */
+  latestMappingDiagnostic?: CoordinateMappingDiagnostic | null;
   startedAt: string;
   completedAt: string | null;
 }
@@ -300,6 +406,13 @@ export interface AlignmentValidationExportReport {
     paperSpace: 'paper-mm-origin-tl-paper-corner';
     imageSpace: 'native-camera-image-pixels';
     errorDefinition: 'Euclidean distance between expected board coordinate and inverse-homography transformed observed tap coordinate (mm)';
+  };
+  /** Stage 2B.1.2 diagnostic-only layer for reproducing pointer-to-image coordinate mapping. */
+  coordinateMappingDiagnostics: {
+    diagnosticVersion: '1.0';
+    description: string;
+    latestTapAttempt: CoordinateMappingDiagnostic | null;
+    perTarget: TargetPredictionDiagnostic[];
   };
 }
 

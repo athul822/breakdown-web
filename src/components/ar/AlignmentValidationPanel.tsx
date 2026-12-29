@@ -27,6 +27,7 @@ import {
   AlignmentValidationSession,
   BoardAlignmentDiagnostics,
   DrawingSurfaceGeometry,
+  LiveMappingGeometrySnapshot,
   ValidationTargetId,
   buildAlignmentValidationFilename,
   buildAlignmentValidationReport,
@@ -43,6 +44,7 @@ interface AlignmentValidationPanelProps {
   alignment: BoardAlignmentDiagnostics | null;
   session: AlignmentValidationSession | null;
   tapFeedback: { type: 'error' | 'info'; text: string } | null;
+  getLiveMappingGeometry?: () => LiveMappingGeometrySnapshot;
   onStartValidation: () => void;
   onCancelValidation: () => void;
   onResetValidation: () => void;
@@ -66,6 +68,7 @@ export default function AlignmentValidationPanel({
   alignment,
   session,
   tapFeedback,
+  getLiveMappingGeometry,
   onStartValidation,
   onCancelValidation,
   onResetValidation,
@@ -73,6 +76,7 @@ export default function AlignmentValidationPanel({
 }: AlignmentValidationPanelProps) {
   const [showInstructions, setShowInstructions] = useState(false);
   const [showTable, setShowTable] = useState(false);
+  const [showMappingDiag, setShowMappingDiag] = useState(false);
   const [exportNotice, setExportNotice] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -546,6 +550,146 @@ export default function AlignmentValidationPanel({
           </button>
         </div>
       )}
+
+      {/* Compact Expandable Stage 2B.1.2 Coordinate Mapping Diagnostics */}
+      <div className="space-y-1.5 pt-1">
+        <button
+          type="button"
+          onClick={() => setShowMappingDiag((prev) => !prev)}
+          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg border border-slate-800 bg-slate-950/60 hover:bg-slate-800/70 text-[11px] text-slate-300 cursor-pointer"
+        >
+          <span>Coordinate Mapping Diagnostics</span>
+          {showMappingDiag ? (
+            <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+          ) : (
+            <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+          )}
+        </button>
+
+        {showMappingDiag && (() => {
+          const live = getLiveMappingGeometry ? getLiveMappingGeometry() : null;
+          const latestTap = session?.latestMappingDiagnostic ?? null;
+          const fmtNum = (v: number | null | undefined, d = 1) =>
+            typeof v === 'number' && Number.isFinite(v) ? v.toFixed(d) : '—';
+          const fmtRect = (r: { left: number; top: number; width: number; height: number } | null | undefined) =>
+            r ? `L${fmtNum(r.left)} T${fmtNum(r.top)} ${fmtNum(r.width)}×${fmtNum(r.height)}` : '—';
+          const fmtSize = (s: { width: number; height: number } | null | undefined, d = 1) =>
+            s ? `${fmtNum(s.width, d)}×${fmtNum(s.height, d)}` : '—';
+          const disp = latestTap?.displayRect ?? live?.displayRect ?? null;
+          const videoSize = latestTap?.videoNativeSize ?? live?.videoNativeSize ?? null;
+          const frameSize = latestTap?.mappingFrameSize ?? live?.alignmentFrameSize ?? null;
+          const canvasCss = latestTap?.canvasCssSize ?? live?.canvasCssSize ?? null;
+          const canvasBacking = latestTap?.canvasBackingSize ?? live?.canvasBackingSize ?? null;
+          const videoRect = latestTap?.videoRect ?? live?.videoRect ?? null;
+          const canvasRect = latestTap?.canvasRect ?? live?.canvasRect ?? null;
+          const rectDelta = latestTap?.videoVsCanvasRectDelta ?? live?.videoVsCanvasRectDelta ?? null;
+          const dpr = latestTap?.devicePixelRatio ?? live?.devicePixelRatio ?? null;
+          const drawDpr = latestTap?.overlayDrawDpr ?? live?.overlayDrawDpr ?? null;
+          const drawCss = latestTap?.overlayDrawCssSize ?? live?.overlayDrawCssSize ?? null;
+          const objFit = latestTap?.videoComputedObjectFit ?? live?.videoComputedObjectFit ?? '—';
+
+          return (
+            <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5 space-y-1.5 text-[10px] font-mono tabular-nums text-slate-300">
+              <div className="flex justify-between gap-2">
+                <span className="font-sans text-slate-500">Camera frame (video):</span>
+                <span className="text-right">{fmtSize(videoSize, 0)} px</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="font-sans text-slate-500">Mapping frame size:</span>
+                <span className="text-right">{fmtSize(frameSize, 0)} px</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="font-sans text-slate-500">Canvas CSS / draw:</span>
+                <span className="text-right">
+                  {fmtSize(canvasCss, 1)} / {fmtSize(drawCss, 0)}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="font-sans text-slate-500">Canvas backing:</span>
+                <span className="text-right">{fmtSize(canvasBacking, 0)} px</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="font-sans text-slate-500">DPR (raw / draw):</span>
+                <span className="text-right">
+                  {fmtNum(dpr, 3)} / {fmtNum(drawDpr, 3)}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="font-sans text-slate-500">Fit mode / CSS:</span>
+                <span className="text-right">
+                  {latestTap?.fitMode ?? live?.fitMode ?? 'contain'} / {objFit}
+                </span>
+              </div>
+              <div className="border-t border-slate-800 pt-1.5 space-y-1">
+                <div className="flex justify-between gap-2">
+                  <span className="font-sans text-slate-500">Canvas rect:</span>
+                  <span className="text-right">{fmtRect(canvasRect)}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="font-sans text-slate-500">Video rect:</span>
+                  <span className="text-right">{fmtRect(videoRect)}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="font-sans text-slate-500">Rect delta (V−C):</span>
+                  <span className="text-right">{fmtRect(rectDelta)}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="font-sans text-slate-500">Display rect:</span>
+                  <span className="text-right">
+                    {disp
+                      ? `x${fmtNum(disp.x)} y${fmtNum(disp.y)} ${fmtNum(disp.width)}×${fmtNum(disp.height)}`
+                      : '—'}
+                  </span>
+                </div>
+              </div>
+              <div className="border-t border-slate-800 pt-1.5 space-y-1">
+                <div className="flex justify-between gap-2">
+                  <span className="font-sans text-slate-500">Last client (CSS):</span>
+                  <span className="text-right">
+                    {latestTap
+                      ? `(${fmtNum(latestTap.clientX)}, ${fmtNum(latestTap.clientY)})`
+                      : 'No tap yet'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="font-sans text-slate-500">Local canvas CSS:</span>
+                  <span className="text-right">
+                    {latestTap
+                      ? `(${fmtNum(latestTap.localCanvasCssPx.x)}, ${fmtNum(latestTap.localCanvasCssPx.y)})`
+                      : '—'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="font-sans text-slate-500">Mapped image px:</span>
+                  <span className="text-right">
+                    {latestTap?.mappedImagePx
+                      ? `(${fmtNum(latestTap.mappedImagePx.x)}, ${fmtNum(latestTap.mappedImagePx.y)})`
+                      : '—'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="font-sans text-slate-500">Mapping status:</span>
+                  <span
+                    className={`text-right ${
+                      latestTap?.mappingStatus === 'ok'
+                        ? 'text-emerald-400'
+                        : latestTap?.mappingStatus === 'rejected'
+                        ? 'text-red-400'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {latestTap
+                      ? latestTap.mappingStatus === 'ok'
+                        ? 'ok'
+                        : `rejected (${latestTap.rejectionReason})`
+                      : 'idle'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+      </div>
 
       {exportNotice && (
         <div
