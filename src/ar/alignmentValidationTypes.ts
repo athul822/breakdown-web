@@ -112,6 +112,56 @@ export interface VideoDisplayRectSnapshot {
   fitMode: 'contain' | 'cover';
 }
 
+export interface VisualViewportSnapshot {
+  width: number;
+  height: number;
+  offsetLeft: number;
+  offsetTop: number;
+  pageLeft: number;
+  pageTop: number;
+  scale: number;
+}
+
+export interface RenderedCrosshairSnapshot {
+  targetId: ValidationTargetId;
+  /** Predicted target coordinate in native camera-image px used in the last overlay draw. */
+  predictedImagePx: Point2DPx;
+  /** Coordinate passed into ctx.moveTo()/ctx.arc() inside drawValidationTargetOverlay (rounded-CSS draw space). */
+  drawContextCssPx: Point2DPx;
+  /**
+   * Effective crosshair centre in actual canvas CSS layout box after accounting for
+   * backing-store stretching: drawContextCssPx * overlayDrawDpr * (canvasCss / canvasBacking).
+   */
+  renderedCanvasCssPx: Point2DPx;
+  overlayDrawCssSize: { width: number; height: number };
+  canvasCssSize: { width: number; height: number };
+  canvasBackingSize: { width: number; height: number };
+  overlayDrawDpr: number;
+  frameWidth: number;
+  frameHeight: number;
+  renderedAt: string;
+}
+
+export interface PointerEventSnapshot {
+  pointerType: string | null;
+  clientX: number;
+  clientY: number;
+  pageX: number | null;
+  pageY: number | null;
+  screenX: number | null;
+  screenY: number | null;
+  offsetX: number | null;
+  offsetY: number | null;
+}
+
+export interface CoordinateDeltaSummary {
+  sampleCount: number;
+  avgDeltaDisplayCssPx: { dx: number; dy: number } | null;
+  avgDeltaOverlayDrawCssPx: { dx: number; dy: number } | null;
+  avgDeltaRenderedCrosshairCssPx: { dx: number; dy: number } | null;
+  avgDeltaOverlayVsDisplayCssPx: { dx: number; dy: number } | null;
+}
+
 export interface CoordinateMappingDiagnostic {
   /** Raw DOM pointer event coordinates in CSS pixels. */
   clientX: number;
@@ -120,6 +170,16 @@ export interface CoordinateMappingDiagnostic {
   canvasRect: ClientRectSnapshot;
   /** Local pointer coordinates relative to canvas top-left in CSS pixels. */
   localCanvasCssPx: Point2DPx;
+  /** Pointer coordinates relative to displayed video image top-left in CSS pixels. */
+  localVideoImageCssPx?: Point2DPx | null;
+  /** Extended raw DOM pointer event metadata (for zoom/scrcpy investigation). */
+  pointerEvent?: PointerEventSnapshot | null;
+  /** `nativeEvent.offsetX/Y - (clientX/Y - rect.left/top)` in CSS px (0 when aligned). */
+  offsetVsClientLocalDelta?: Point2DPx | null;
+  /** Browser visualViewport snapshot at tap time (catches pinch/browser zoom). */
+  visualViewport?: VisualViewportSnapshot | null;
+  /** Actual crosshair coordinate recorded during the most recent overlay canvas draw. */
+  renderedCrosshair?: RenderedCrosshairSnapshot | null;
   /** Video element getBoundingClientRect() in CSS pixels (if available). */
   videoRect: ClientRectSnapshot | null;
   /** Delta between videoRect and canvasRect (video - canvas) in CSS pixels. */
@@ -163,12 +223,22 @@ export interface TargetPredictionDiagnostic {
   predictedDisplayCssPx: Point2DPx | null;
   /** Forward-predicted crosshair position in display CSS px (using overlayDrawCssSize rounding). */
   predictedOverlayDrawCssPx: Point2DPx | null;
+  /** Coordinate actually passed into ctx drawing calls on the last frame before tap. */
+  renderedCrosshairDrawContextCssPx?: Point2DPx | null;
+  /** Effective rendered crosshair centre in canvas CSS layout box (accounts for backing-store stretch). */
+  actualRenderedCrosshairCssPx?: Point2DPx | null;
   /** Observed pointer position in local canvas CSS px. */
   observedDisplayCssPx: Point2DPx | null;
+  /** Observed pointer position relative to displayed video image top-left in CSS px. */
+  observedVideoImageCssPx?: Point2DPx | null;
   /** Observed pointer position in native image px. */
   observedImagePx: Point2DPx | null;
-  /** Observed minus predicted difference in CSS px. */
+  /** Observed minus predicted display position in CSS px. */
   deltaCssPx: { dx: number; dy: number; distance: number } | null;
+  /** Observed minus predicted overlay-draw (rounded CSS) position in CSS px. */
+  deltaVsOverlayDrawCssPx?: { dx: number; dy: number; distance: number } | null;
+  /** Observed minus actual rendered crosshair centre in canvas CSS px. */
+  deltaVsRenderedCrosshairCssPx?: { dx: number; dy: number; distance: number } | null;
   /** Observed minus predicted difference in native image px. */
   deltaImagePx: { dx: number; dy: number; distance: number } | null;
   /** Recovered minus expected difference in physical mm. */
@@ -407,10 +477,11 @@ export interface AlignmentValidationExportReport {
     imageSpace: 'native-camera-image-pixels';
     errorDefinition: 'Euclidean distance between expected board coordinate and inverse-homography transformed observed tap coordinate (mm)';
   };
-  /** Stage 2B.1.2 diagnostic-only layer for reproducing pointer-to-image coordinate mapping. */
+  /** Stage 2B.1.2/2B.1.3 diagnostic-only layer for reproducing pointer-to-image coordinate mapping. */
   coordinateMappingDiagnostics: {
     diagnosticVersion: '1.0';
     description: string;
+    summary?: CoordinateDeltaSummary;
     latestTapAttempt: CoordinateMappingDiagnostic | null;
     perTarget: TargetPredictionDiagnostic[];
   };

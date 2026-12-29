@@ -18,7 +18,10 @@ import {
   BoardMovementCheckResult,
   BoardPoseBaseline,
   ClientRectSnapshot,
+  CoordinateDeltaSummary,
   CoordinateMappingDiagnostic,
+  PointerEventSnapshot,
+  RenderedCrosshairSnapshot,
   TargetPredictionDiagnostic,
   ValidationHomographySnapshot,
   ValidationSessionOptions,
@@ -28,6 +31,7 @@ import {
   ValidationTargetId,
   ValidationTargetMeasurement,
   VideoDisplayRectSnapshot,
+  VisualViewportSnapshot,
 } from './alignmentValidationTypes';
 import { roundMm } from './geometry';
 import {
@@ -822,9 +826,103 @@ export function buildVideoDisplayRectSnapshot(
 }
 
 /**
- * Build a Stage 2B.1.2 diagnostic-only record capturing raw pointer inputs,
+ * Project a coordinate from `drawDetectionOverlay()`'s 2D context space
+ * (after `ctx.setTransform(overlayDrawDpr, 0, 0, overlayDrawDpr, 0, 0)`) into
+ * the actual canvas CSS layout box, accounting for any fractional difference
+ * between `canvas.width / canvas.height` and `canvasCss * overlayDrawDpr`.
+ */
+export function computeRenderedCanvasCssPoint(
+  drawContextCssPx: Point2DPx,
+  overlayDrawDpr: number,
+  canvasCssSize: { width: number; height: number },
+  canvasBackingSize: { width: number; height: number }
+): Point2DPx {
+  if (
+    !isFinitePositive(overlayDrawDpr) ||
+    !isFinitePositive(canvasCssSize.width) ||
+    !isFinitePositive(canvasCssSize.height) ||
+    !isFinitePositive(canvasBackingSize.width) ||
+    !isFinitePositive(canvasBackingSize.height)
+  ) {
+    return { x: drawContextCssPx.x, y: drawContextCssPx.y };
+  }
+  return {
+    x: (drawContextCssPx.x * overlayDrawDpr * canvasCssSize.width) / canvasBackingSize.width,
+    y: (drawContextCssPx.y * overlayDrawDpr * canvasCssSize.height) / canvasBackingSize.height,
+  };
+}
+
+function makeDelta2D(
+  observed: Point2DPx | null | undefined,
+  reference: Point2DPx | null | undefined
+): { dx: number; dy: number; distance: number } | null {
+  if (!observed || !reference) return null;
+  const dx = observed.x - reference.x;
+  const dy = observed.y - reference.y;
+  return { dx, dy, distance: Math.hypot(dx, dy) };
+}
+
+function averageDeltas(
+  items: Array<{ dx: number; dy: number } | null | undefined>
+): { dx: number; dy: number } | null {
+  let sumX = 0;
+  let sumY = 0;
+  let count = 0;
+  for (const item of items) {
+    if (!item || !isFiniteNumber(item.dx) || !isFiniteNumber(item.dy)) continue;
+    sumX += item.dx;
+    sumY += item.dy;
+    count += 1;
+  }
+  if (count === 0) return null;
+  return { dx: sumX / count, dy: sumY / count };
+}
+
+/**
+ * Summarize mean horizontal/vertical CSS-pixel deltas across measured targets
+ * comparing observed pointer positions against:
+ *   1. `predictedDisplayCssPx` (unrounded canvas box)
+ *   2. `predictedOverlayDrawCssPx` (rounded CSS draw box)
+ *   3. `actualRenderedCrosshairCssPx` (rounded CSS + backing-store stretch)
+ */
+export function summarizeTargetCoordinateDeltas(
+  perTarget: readonly TargetPredictionDiagnostic[]
+): CoordinateDeltaSummary {
+  const displayDeltas: Array<{ dx: number; dy: number } | null | undefined> = [];
+  const overlayDeltas: Array<{ dx: number; dy: number } | null | undefined> = [];
+  const renderedDeltas: Array<{ dx: number; dy: number } | null | undefined> = [];
+  const overlayVsDisplay: Array<{ dx: number; dy: number } | null> = [];
+  let sampleCount = 0;
+
+  for (const t of perTarget) {
+    if (t.observedDisplayCssPx) {
+      sampleCount += 1;
+    }
+    displayDeltas.push(t.deltaCssPx);
+    overlayDeltas.push(t.deltaVsOverlayDrawCssPx);
+    renderedDeltas.push(t.deltaVsRenderedCrosshairCssPx);
+    if (t.predictedOverlayDrawCssPx && t.predictedDisplayCssPx) {
+      overlayVsDisplay.push({
+        dx: t.predictedOverlayDrawCssPx.x - t.predictedDisplayCssPx.x,
+        dy: t.predictedOverlayDrawCssPx.y - t.predictedDisplayCssPx.y,
+      });
+    }
+  }
+
+  return {
+    sampleCount,
+    avgDeltaDisplayCssPx: averageDeltas(displayDeltas),
+    avgDeltaOverlayDrawCssPx: averageDeltas(overlayDeltas),
+    avgDeltaRenderedCrosshairCssPx: averageDeltas(renderedDeltas),
+    avgDeltaOverlayVsDisplayCssPx: averageDeltas(overlayVsDisplay),
+  };
+}
+
+/**
+ * Build a Stage 2B.1.2 / 2B.1.3 diagnostic-only record capturing raw pointer inputs,
  * rendered `<video>` and `<canvas>` bounding boxes, backing-store dimensions,
- * DPR, fit mode, calculated video display rect, and mapped native image coords.
+ * DPR, fit mode, calculated video display rect, optional extended pointer/viewport
+ * metadata, actual rendered crosshair snapshot, and mapped native image coords.
  *
  * Does NOT apply any correction or alter `mapClientPointToImagePx()`.
  */
@@ -841,6 +939,9 @@ export function buildCoordinateMappingDiagnostic(params: {
   overlayDrawDpr?: number | null;
   fitMode?: VideoFitMode;
   videoComputedObjectFit?: string | null;
+  pointerEvent?: PointerEventSnapshot | null;
+  visualViewport?: VisualViewportSnapshot | null;
+  renderedCrosshair?: RenderedCrosshairSnapshot | null;
   mappedResult: ReturnType<typeof mapClientPointToImagePx>;
   capturedAt?: string;
 }): CoordinateMappingDiagnostic {
@@ -858,12 +959,42 @@ export function buildCoordinateMappingDiagnostic(params: {
     x: params.clientX - canvasRect.left,
     y: params.clientY - canvasRect.top,
   };
+  const localVideoImageCssPx: Point2DPx | null = displayRect
+    ? {
+        x: localCanvasCssPx.x - displayRect.x,
+        y: localCanvasCssPx.y - displayRect.y,
+      }
+    : null;
+  const offsetVsClientLocalDelta: Point2DPx | null =
+    params.pointerEvent &&
+    isFiniteNumber(params.pointerEvent.offsetX) &&
+    isFiniteNumber(params.pointerEvent.offsetY)
+      ? {
+          x: params.pointerEvent.offsetX - localCanvasCssPx.x,
+          y: params.pointerEvent.offsetY - localCanvasCssPx.y,
+        }
+      : null;
 
   return {
     clientX: params.clientX,
     clientY: params.clientY,
     canvasRect,
     localCanvasCssPx,
+    localVideoImageCssPx,
+    pointerEvent: params.pointerEvent ? { ...params.pointerEvent } : null,
+    offsetVsClientLocalDelta,
+    visualViewport: params.visualViewport ? { ...params.visualViewport } : null,
+    renderedCrosshair: params.renderedCrosshair
+      ? {
+          ...params.renderedCrosshair,
+          predictedImagePx: { ...params.renderedCrosshair.predictedImagePx },
+          drawContextCssPx: { ...params.renderedCrosshair.drawContextCssPx },
+          renderedCanvasCssPx: { ...params.renderedCrosshair.renderedCanvasCssPx },
+          overlayDrawCssSize: { ...params.renderedCrosshair.overlayDrawCssSize },
+          canvasCssSize: { ...params.renderedCrosshair.canvasCssSize },
+          canvasBackingSize: { ...params.renderedCrosshair.canvasBackingSize },
+        }
+      : null,
     videoRect,
     videoVsCanvasRectDelta: computeRectDelta(videoRect, canvasRect),
     videoNativeSize: params.videoNativeSize ? { ...params.videoNativeSize } : null,
@@ -901,9 +1032,14 @@ export function buildTargetPredictionDiagnostic(
       expectedImagePx: null,
       predictedDisplayCssPx: null,
       predictedOverlayDrawCssPx: null,
+      renderedCrosshairDrawContextCssPx: null,
+      actualRenderedCrosshairCssPx: null,
       observedDisplayCssPx: null,
+      observedVideoImageCssPx: null,
       observedImagePx: null,
       deltaCssPx: null,
+      deltaVsOverlayDrawCssPx: null,
+      deltaVsRenderedCrosshairCssPx: null,
       deltaImagePx: null,
       deltaMm: null,
       tapGeometry: tapGeometry ?? null,
@@ -914,6 +1050,14 @@ export function buildTargetPredictionDiagnostic(
   let predictedOverlayDrawCssPx: Point2DPx | null = null;
   const observedDisplayCssPx: Point2DPx | null = tapGeometry
     ? { ...tapGeometry.localCanvasCssPx }
+    : null;
+  const observedVideoImageCssPx: Point2DPx | null = tapGeometry?.localVideoImageCssPx
+    ? { ...tapGeometry.localVideoImageCssPx }
+    : tapGeometry?.displayRect
+    ? {
+        x: tapGeometry.localCanvasCssPx.x - tapGeometry.displayRect.x,
+        y: tapGeometry.localCanvasCssPx.y - tapGeometry.displayRect.y,
+      }
     : null;
 
   if (tapGeometry?.displayRect) {
@@ -944,17 +1088,36 @@ export function buildTargetPredictionDiagnostic(
     predictedOverlayDrawCssPx = mapImagePointToDisplay(measurement.predictedImagePx, drawRect);
   }
 
-  const deltaCssPx =
-    observedDisplayCssPx && predictedDisplayCssPx
-      ? {
-          dx: observedDisplayCssPx.x - predictedDisplayCssPx.x,
-          dy: observedDisplayCssPx.y - predictedDisplayCssPx.y,
-          distance: Math.hypot(
-            observedDisplayCssPx.x - predictedDisplayCssPx.x,
-            observedDisplayCssPx.y - predictedDisplayCssPx.y
-          ),
-        }
+  // Prefer the exact rendered crosshair snapshot captured in drawValidationTargetOverlay();
+  // otherwise derive it analytically from predictedOverlayDrawCssPx + backing-store/CSS sizes.
+  const renderedCrosshairDrawContextCssPx: Point2DPx | null =
+    tapGeometry?.renderedCrosshair?.drawContextCssPx
+      ? { ...tapGeometry.renderedCrosshair.drawContextCssPx }
+      : predictedOverlayDrawCssPx
+      ? { ...predictedOverlayDrawCssPx }
       : null;
+
+  const actualRenderedCrosshairCssPx: Point2DPx | null =
+    tapGeometry?.renderedCrosshair?.renderedCanvasCssPx
+      ? { ...tapGeometry.renderedCrosshair.renderedCanvasCssPx }
+      : predictedOverlayDrawCssPx &&
+        tapGeometry?.overlayDrawDpr != null &&
+        tapGeometry.canvasBackingSize &&
+        tapGeometry.canvasCssSize
+      ? computeRenderedCanvasCssPoint(
+          predictedOverlayDrawCssPx,
+          tapGeometry.overlayDrawDpr,
+          tapGeometry.canvasCssSize,
+          tapGeometry.canvasBackingSize
+        )
+      : null;
+
+  const deltaCssPx = makeDelta2D(observedDisplayCssPx, predictedDisplayCssPx);
+  const deltaVsOverlayDrawCssPx = makeDelta2D(observedDisplayCssPx, predictedOverlayDrawCssPx);
+  const deltaVsRenderedCrosshairCssPx = makeDelta2D(
+    observedDisplayCssPx,
+    actualRenderedCrosshairCssPx
+  );
 
   return {
     targetId: target.id,
@@ -963,9 +1126,14 @@ export function buildTargetPredictionDiagnostic(
     expectedImagePx: { ...measurement.predictedImagePx },
     predictedDisplayCssPx,
     predictedOverlayDrawCssPx,
+    renderedCrosshairDrawContextCssPx,
+    actualRenderedCrosshairCssPx,
     observedDisplayCssPx,
+    observedVideoImageCssPx,
     observedImagePx: { ...measurement.observedImagePx },
     deltaCssPx,
+    deltaVsOverlayDrawCssPx,
+    deltaVsRenderedCrosshairCssPx,
     deltaImagePx: {
       dx: measurement.dxPx,
       dy: measurement.dyPx,
@@ -1440,19 +1608,23 @@ export function buildAlignmentValidationReport(
       errorDefinition:
         'Euclidean distance between expected board coordinate and inverse-homography transformed observed tap coordinate (mm)',
     },
-    coordinateMappingDiagnostics: {
-      diagnosticVersion: '1.0',
-      description:
-        'Diagnostic-only snapshot of raw pointer inputs, rendered video/canvas bounding boxes, backing-store dimensions, DPR, calculated display rectangles, and predicted-vs-observed deltas in CSS px, native image px, and physical mm. No correction or offset is applied.',
-      latestTapAttempt: session.latestMappingDiagnostic ?? null,
-      perTarget: session.targets.map((t) => {
+    coordinateMappingDiagnostics: (() => {
+      const perTarget = session.targets.map((t) => {
         const m = session.measurements[t.id] ?? null;
         if (m?.mappingDiagnostic) {
           return m.mappingDiagnostic;
         }
         return buildTargetPredictionDiagnostic(t, m, null);
-      }),
-    },
+      });
+      return {
+        diagnosticVersion: '1.0',
+        description:
+          'Diagnostic-only snapshot of raw pointer inputs, rendered crosshair centres (accounting for rounded CSS size and backing-store stretch), rendered video/canvas bounding boxes, visualViewport, DPR, calculated display rectangles, and predicted-vs-observed deltas in CSS px, native image px, and physical mm. No correction or offset is applied.',
+        summary: summarizeTargetCoordinateDeltas(perTarget),
+        latestTapAttempt: session.latestMappingDiagnostic ?? null,
+        perTarget,
+      };
+    })(),
   };
 }
 

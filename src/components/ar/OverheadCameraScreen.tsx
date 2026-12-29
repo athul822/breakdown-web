@@ -45,12 +45,16 @@ import {
   MarkerCornerId,
   PaperSurfaceSource,
   Point2DPx,
+  PointerEventSnapshot,
+  RenderedCrosshairSnapshot,
   ValidationTargetId,
+  VisualViewportSnapshot,
   buildAlignmentCacheSignature,
   buildCoordinateMappingDiagnostic,
   buildVideoDisplayRectSnapshot,
   computeBoardAlignment,
   computeRectDelta,
+  computeRenderedCanvasCssPoint,
   computeVideoDisplayRect,
   createAlignmentValidationSession,
   mapClientPointToImagePx,
@@ -314,7 +318,17 @@ function drawValidationTargetOverlay(
   ctx: CanvasRenderingContext2D,
   session: AlignmentValidationSession | null,
   alignment: BoardAlignmentDiagnostics | null,
-  mapPt: (x: number, y: number) => { x: number; y: number }
+  mapPt: (x: number, y: number) => { x: number; y: number },
+  renderCapture?: {
+    targetMap: Partial<Record<ValidationTargetId, RenderedCrosshairSnapshot>>;
+    overlayDrawCssSize: { width: number; height: number };
+    canvasCssSize: { width: number; height: number };
+    canvasBackingSize: { width: number; height: number };
+    overlayDrawDpr: number;
+    frameWidth: number;
+    frameHeight: number;
+    renderedAt: string;
+  }
 ): void {
   if (!session || session.status === 'idle' || session.status === 'invalidated-board-moved') {
     return;
@@ -335,6 +349,26 @@ function drawValidationTargetOverlay(
     if (!predictedImg) continue;
 
     const p = mapPt(predictedImg.x, predictedImg.y);
+    if (renderCapture) {
+      renderCapture.targetMap[t.id] = {
+        targetId: t.id,
+        predictedImagePx: { x: predictedImg.x, y: predictedImg.y },
+        drawContextCssPx: { x: p.x, y: p.y },
+        renderedCanvasCssPx: computeRenderedCanvasCssPoint(
+          p,
+          renderCapture.overlayDrawDpr,
+          renderCapture.canvasCssSize,
+          renderCapture.canvasBackingSize
+        ),
+        overlayDrawCssSize: { ...renderCapture.overlayDrawCssSize },
+        canvasCssSize: { ...renderCapture.canvasCssSize },
+        canvasBackingSize: { ...renderCapture.canvasBackingSize },
+        overlayDrawDpr: renderCapture.overlayDrawDpr,
+        frameWidth: renderCapture.frameWidth,
+        frameHeight: renderCapture.frameHeight,
+        renderedAt: renderCapture.renderedAt,
+      };
+    }
     const m = session.measurements[t.id];
     const isActive = session.status === 'active' && session.activeTargetId === t.id;
 
@@ -431,7 +465,8 @@ function drawDetectionOverlay(
   result: BoardDetectionResult | null,
   alignment: BoardAlignmentDiagnostics | null,
   showPaperOverlay: boolean,
-  validationSession: AlignmentValidationSession | null = null
+  validationSession: AlignmentValidationSession | null = null,
+  renderedCrosshairsOut: Partial<Record<ValidationTargetId, RenderedCrosshairSnapshot>> | null = null
 ): void {
   const rect = canvas.getBoundingClientRect();
   const cssW = Math.max(1, Math.round(rect.width));
@@ -468,8 +503,30 @@ function drawDetectionOverlay(
   }
 
   // 0b. Draw Stage 2B.1.1 predicted validation target crosshairs above paper boundary
+  if (renderedCrosshairsOut) {
+    for (const k of Object.keys(renderedCrosshairsOut) as ValidationTargetId[]) {
+      delete renderedCrosshairsOut[k];
+    }
+  }
   if (validationSession) {
-    drawValidationTargetOverlay(ctx, validationSession, alignment, mapPt);
+    drawValidationTargetOverlay(
+      ctx,
+      validationSession,
+      alignment,
+      mapPt,
+      renderedCrosshairsOut
+        ? {
+            targetMap: renderedCrosshairsOut,
+            overlayDrawCssSize: { width: cssW, height: cssH },
+            canvasCssSize: { width: rect.width, height: rect.height },
+            canvasBackingSize: { width: canvas.width, height: canvas.height },
+            overlayDrawDpr: dpr,
+            frameWidth: result.frameWidth,
+            frameHeight: result.frameHeight,
+            renderedAt: new Date().toISOString(),
+          }
+        : undefined
+    );
   }
 
   // 1. Draw subtle dashed connecting frame when all 4 matched board markers are present
@@ -648,6 +705,7 @@ export default function OverheadCameraScreen({
   const latestResultRef = useRef<BoardDetectionResult | null>(null);
   const latestAlignmentRef = useRef<BoardAlignmentDiagnostics | null>(null);
   const validationSessionRef = useRef<AlignmentValidationSession | null>(null);
+  const renderedCrosshairsRef = useRef<Partial<Record<ValidationTargetId, RenderedCrosshairSnapshot>>>({});
   const alignmentCacheRef = useRef<{
     sig: string;
     alignment: BoardAlignmentDiagnostics;
@@ -775,7 +833,8 @@ export default function OverheadCameraScreen({
               result,
               alignment,
               showPaperOverlayRef.current,
-              validationSessionRef.current
+              validationSessionRef.current,
+              renderedCrosshairsRef.current
             );
           }
 
@@ -882,7 +941,8 @@ export default function OverheadCameraScreen({
         latestResultRef.current,
         latestAlignmentRef.current,
         showPaperOverlay,
-        validationSessionRef.current
+        validationSessionRef.current,
+        renderedCrosshairsRef.current
       );
     }
   }, [showPaperOverlay, validationSession]);
@@ -931,7 +991,8 @@ export default function OverheadCameraScreen({
           latestResultRef.current,
           latestAlignmentRef.current,
           showPaperOverlayRef.current,
-          validationSessionRef.current
+          validationSessionRef.current,
+          renderedCrosshairsRef.current
         );
       }
     };
@@ -1150,6 +1211,39 @@ export default function OverheadCameraScreen({
         'contain'
       );
 
+      const nativeEvt = e.nativeEvent;
+      const pointerEvent: PointerEventSnapshot = {
+        pointerType: e.pointerType || null,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        pageX: typeof e.pageX === 'number' && Number.isFinite(e.pageX) ? e.pageX : null,
+        pageY: typeof e.pageY === 'number' && Number.isFinite(e.pageY) ? e.pageY : null,
+        screenX: typeof e.screenX === 'number' && Number.isFinite(e.screenX) ? e.screenX : null,
+        screenY: typeof e.screenY === 'number' && Number.isFinite(e.screenY) ? e.screenY : null,
+        offsetX:
+          nativeEvt && typeof nativeEvt.offsetX === 'number' && Number.isFinite(nativeEvt.offsetX)
+            ? nativeEvt.offsetX
+            : null,
+        offsetY:
+          nativeEvt && typeof nativeEvt.offsetY === 'number' && Number.isFinite(nativeEvt.offsetY)
+            ? nativeEvt.offsetY
+            : null,
+      };
+      const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+      const visualViewport: VisualViewportSnapshot | null = vv
+        ? {
+            width: vv.width,
+            height: vv.height,
+            offsetLeft: vv.offsetLeft,
+            offsetTop: vv.offsetTop,
+            pageLeft: vv.pageLeft,
+            pageTop: vv.pageTop,
+            scale: vv.scale,
+          }
+        : null;
+      const renderedCrosshair =
+        renderedCrosshairsRef.current[session.activeTargetId] ?? null;
+
       const mappingDiagnostic = buildCoordinateMappingDiagnostic({
         clientX: e.clientX,
         clientY: e.clientY,
@@ -1168,6 +1262,9 @@ export default function OverheadCameraScreen({
         overlayDrawDpr,
         fitMode: 'contain',
         videoComputedObjectFit,
+        pointerEvent,
+        visualViewport,
+        renderedCrosshair,
         mappedResult: mapped,
       });
 
@@ -1218,7 +1315,8 @@ export default function OverheadCameraScreen({
           latestResult,
           latestAlignment,
           showPaperOverlayRef.current,
-          tapResult.session
+          tapResult.session,
+          renderedCrosshairsRef.current
         );
       }
     },

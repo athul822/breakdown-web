@@ -660,6 +660,46 @@ export default function AlignmentValidationPanel({
                   </span>
                 </div>
                 <div className="flex justify-between gap-2">
+                  <span className="font-sans text-slate-500">Local video CSS:</span>
+                  <span className="text-right">
+                    {latestTap?.localVideoImageCssPx
+                      ? `(${fmtNum(latestTap.localVideoImageCssPx.x)}, ${fmtNum(latestTap.localVideoImageCssPx.y)})`
+                      : '—'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="font-sans text-slate-500">offset − client Δ:</span>
+                  <span className="text-right">
+                    {latestTap?.offsetVsClientLocalDelta
+                      ? `(${fmtNum(latestTap.offsetVsClientLocalDelta.x, 2)}, ${fmtNum(latestTap.offsetVsClientLocalDelta.y, 2)})`
+                      : '—'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="font-sans text-slate-500">Viewport scale:</span>
+                  <span className="text-right">
+                    {latestTap?.visualViewport
+                      ? fmtNum(latestTap.visualViewport.scale, 3)
+                      : '—'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="font-sans text-slate-500">Obs − Rendered Δ:</span>
+                  <span className="text-right">
+                    {latestTap?.renderedCrosshair
+                      ? `(${fmtNum(
+                          latestTap.localCanvasCssPx.x -
+                            latestTap.renderedCrosshair.renderedCanvasCssPx.x,
+                          2
+                        )}, ${fmtNum(
+                          latestTap.localCanvasCssPx.y -
+                            latestTap.renderedCrosshair.renderedCanvasCssPx.y,
+                          2
+                        )})`
+                      : '—'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
                   <span className="font-sans text-slate-500">Mapped image px:</span>
                   <span className="text-right">
                     {latestTap?.mappedImagePx
