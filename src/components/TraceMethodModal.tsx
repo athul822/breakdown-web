@@ -3,14 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Lightweight tracing method selector shown before launching Standard Trace
- * or AR Trace. Stage 3.2A verifies saved board calibration readiness and
- * shows a placeholder after selecting AR Trace without starting any camera.
+ * or AR Trace. Verifies saved board calibration readiness before launching
+ * the live overhead camera AR Trace screen.
  */
 
 import React, { useEffect } from 'react';
 import {
   AlertTriangle,
-  ArrowLeft,
   Camera,
   CheckCircle2,
   Loader2,
@@ -39,10 +38,8 @@ interface TraceMethodModalProps {
   setup: TraceSetup;
   projectName: string | null;
   readiness: ArTraceReadinessResult;
-  preparedArContext: PreparedArTraceContext | null;
   onSelectStandardTrace: () => void;
   onSelectArTrace: (context: PreparedArTraceContext) => void;
-  onBackFromArPlaceholder: () => void;
   onOpenAdvancedArSetup: () => void;
   onClose: () => void;
 }
@@ -60,10 +57,8 @@ export default function TraceMethodModal({
   setup,
   projectName,
   readiness,
-  preparedArContext,
   onSelectStandardTrace,
   onSelectArTrace,
-  onBackFromArPlaceholder,
   onOpenAdvancedArSetup,
   onClose,
 }: TraceMethodModalProps) {
@@ -123,7 +118,7 @@ export default function TraceMethodModal({
                 id="trace-method-modal-title"
                 className="text-sm font-bold text-slate-100 leading-tight"
               >
-                {preparedArContext ? 'AR Trace Ready for Next Stage' : 'Choose Tracing Method'}
+                Choose Tracing Method
               </h2>
               <p className="text-[11px] text-slate-400 truncate mt-0.5">
                 {projectName ? `${projectName} · ${viewLabel}` : viewLabel}
@@ -142,89 +137,6 @@ export default function TraceMethodModal({
 
         {/* Body */}
         <div className="overflow-y-auto p-5 space-y-4">
-          {preparedArContext ? (
-            <div className="space-y-4">
-              <div className="rounded-xl border border-emerald-500/35 bg-emerald-950/20 p-4 space-y-2">
-                <div className="flex items-center gap-2 text-emerald-300 text-xs font-bold">
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span>Board Calibration Validated — Camera Integration Pending</span>
-                </div>
-                <p className="text-xs text-slate-300 leading-relaxed">
-                  AR Trace camera integration will be added in the next implementation stage
-                  (Stage 3.2B). No camera stream has been started. Your selected reference and
-                  validated physical board calibration are preserved and ready.
-                </p>
-              </div>
-
-              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-xl border border-slate-800 bg-slate-950 p-4 text-xs">
-                <div>
-                  <dt className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                    Physical Board
-                  </dt>
-                  <dd className="text-slate-100 font-semibold mt-0.5">
-                    {preparedArContext.board.name}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                    Board ID
-                  </dt>
-                  <dd className="text-slate-300 font-mono mt-0.5 break-all">
-                    {preparedArContext.board.boardId}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                    Paper Size
-                  </dt>
-                  <dd className="text-slate-100 font-semibold tabular-nums mt-0.5">
-                    {preparedArContext.drawingSurface.name} (
-                    {preparedArContext.drawingSurface.widthMm} ×{' '}
-                    {preparedArContext.drawingSurface.heightMm} mm)
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                    Orientation &amp; Reference
-                  </dt>
-                  <dd className="text-slate-100 font-semibold capitalize mt-0.5">
-                    {preparedArContext.drawingSurface.orientation} · {viewLabel}
-                  </dd>
-                </div>
-              </dl>
-
-              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
-                <button
-                  type="button"
-                  onClick={onSelectStandardTrace}
-                  className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition-colors cursor-pointer"
-                  style={{ minHeight: '42px' }}
-                >
-                  <Smartphone className="w-4 h-4" />
-                  <span>Use Standard Trace</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenAdvancedArSetup}
-                  className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
-                  style={{ minHeight: '42px' }}
-                >
-                  <SlidersHorizontal className="w-4 h-4 text-amber-500" />
-                  <span>Open Advanced AR Setup</span>
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={onBackFromArPlaceholder}
-                className="w-full flex items-center justify-center gap-1.5 py-2 text-xs font-semibold text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Back to Tracing Methods</span>
-              </button>
-            </div>
-          ) : (
-            <>
               {/* Standard Trace Card */}
               <section className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-3">
                 <div className="flex items-start justify-between gap-3">
@@ -397,8 +309,6 @@ export default function TraceMethodModal({
                   </>
                 )}
               </section>
-            </>
-          )}
         </div>
       </div>
     </div>

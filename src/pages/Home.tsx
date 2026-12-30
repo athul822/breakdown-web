@@ -17,9 +17,14 @@ import ProjectManager from '../components/ProjectManager';
 import TraceMode, { TraceSetup } from '../components/TraceMode';
 import TraceMethodModal, { PreparedArTraceContext } from '../components/TraceMethodModal';
 import AdvancedArSetupModal from '../components/ar/AdvancedArSetupModal';
+import OverheadCameraScreen from '../components/ar/OverheadCameraScreen';
 import { BreakdownProject } from '../types/project';
 import { ArRegistrationBoard, ArRegistrationConfig } from '../ar/types';
 import { evaluateArTraceReadiness } from '../ar/arTraceReadiness';
+import {
+  resolveActiveCameraOwner,
+  resolveTraceSetupReferenceImage,
+} from '../ar/arTraceSession';
 import {
   AtomicBoardRequest,
   createLocalArBoardAtomic,
@@ -462,6 +467,8 @@ export default function Home() {
   };
 
   const handleOpenAdvancedArForProject = (project: BreakdownProject | null) => {
+    setTraceSetup(null);
+    setActiveArTraceContext(null);
     setArTargetProject(project);
     setShowAdvancedArSetup(true);
   };
@@ -505,8 +512,20 @@ export default function Home() {
   const [activeTraceSetup, setActiveTraceSetup] = useState<TraceSetup | null>(null);
   const [traceSetup, setTraceSetup] = useState<TraceSetup | null>(null);
   const [pendingTraceSetup, setPendingTraceSetup] = useState<TraceSetup | null>(null);
-  const [preparedArTraceContext, setPreparedArTraceContext] =
+  const [activeArTraceContext, setActiveArTraceContext] =
     useState<PreparedArTraceContext | null>(null);
+  const [pendingSetupHandover, setPendingSetupHandover] = useState<{
+    project: BreakdownProject | null;
+  } | null>(null);
+
+  // Strict single-owner camera invariant: AR Trace unmounts & disposes its stream
+  // before Advanced AR Setup is allowed to mount.
+  useEffect(() => {
+    if (!pendingSetupHandover || activeArTraceContext || traceSetup) return;
+    setArTargetProject(pendingSetupHandover.project);
+    setShowAdvancedArSetup(true);
+    setPendingSetupHandover(null);
+  }, [pendingSetupHandover, activeArTraceContext, traceSetup]);
 
   const arBoardsLoading = authLoading || (user ? !cloudArLoaded : !localArLoaded);
 
@@ -519,8 +538,14 @@ export default function Home() {
     [activeProject, arBoards, arBoardsLoading, arBoardsLoadError]
   );
 
+  const activeCameraOwner = resolveActiveCameraOwner({
+    hasStandardTrace: Boolean(traceSetup),
+    hasArTrace: Boolean(activeArTraceContext),
+    hasAdvancedArSetup: showAdvancedArSetup,
+    isHandingOffToSetup: Boolean(pendingSetupHandover),
+  });
+
   const handleRequestOpenTrace = (setup: TraceSetup) => {
-    setPreparedArTraceContext(null);
     setPendingTraceSetup(setup);
   };
 
@@ -1351,7 +1376,7 @@ export default function Home() {
     setAiError(null);
     setActiveTraceSetup(null);
     setPendingTraceSetup(null);
-    setPreparedArTraceContext(null);
+    setActiveArTraceContext(null);
     activeCanvasRef.current = null;
     smoothedCanvasRef.current = null;
   };
@@ -1360,8 +1385,55 @@ export default function Home() {
   const activeCentroids = mode === 'color' ? colorCentroids : valueCentroids;
   const activeMasksMap = mode === 'color' ? colorMasks : valueMasks;
 
-  if (traceSetup) {
+  if (activeCameraOwner === 'standard-trace' && traceSetup) {
     return <TraceMode setup={traceSetup} onClose={() => setTraceSetup(null)} />;
+  }
+
+  if (activeCameraOwner === 'ar-trace' && activeArTraceContext) {
+    const resolvedRef = resolveTraceSetupReferenceImage(
+      activeArTraceContext.traceSetup,
+      activeProject?.name ?? null
+    );
+    const liveCalibrationValid =
+      arTraceReadiness.status === 'ready' &&
+      arTraceReadiness.projectId === activeArTraceContext.projectId &&
+      arTraceReadiness.board.boardId === activeArTraceContext.board.boardId;
+    const calibrationUnavailableMsg =
+      arTraceReadiness.status === 'blocked'
+        ? arTraceReadiness.message
+        : arTraceReadiness.status === 'loading'
+        ? arTraceReadiness.message
+        : !liveCalibrationValid
+        ? 'The active project or board calibration changed. Open Advanced AR Setup to confirm calibration.'
+        : null;
+
+    return (
+      <OverheadCameraScreen
+        key={`ar-trace:${activeArTraceContext.projectId}:${activeArTraceContext.board.boardId}:${activeArTraceContext.calibration.updatedAt}`}
+        presentationMode="trace"
+        board={activeArTraceContext.board}
+        drawingSurface={activeArTraceContext.drawingSurface}
+        paperSurfaceSource="project-calibration"
+        projectId={activeArTraceContext.projectId}
+        projectName={activeProject?.name ?? null}
+        calibrationId={`${activeArTraceContext.projectId}:${activeArTraceContext.board.boardId}:${activeArTraceContext.calibration.updatedAt}`}
+        projectReferenceImage={resolvedRef.src}
+        projectReferenceName={resolvedRef.name}
+        referenceNote={
+          resolvedRef.isCumulativeLayerNote
+            ? 'Showing Layer 1 from the build-up view. Switch to Solo layer, Posterized, or Original for a single sheet reference.'
+            : null
+        }
+        isCalibrationValid={liveCalibrationValid}
+        calibrationUnavailableMessage={calibrationUnavailableMsg}
+        onOpenSetup={() => {
+          setActiveArTraceContext(null);
+          setPendingSetupHandover({ project: activeProject });
+        }}
+        onBack={() => setActiveArTraceContext(null)}
+        onClose={() => setActiveArTraceContext(null)}
+      />
+    );
   }
 
   return (
@@ -1794,7 +1866,7 @@ export default function Home() {
           }}
         />
       )}
-      {showAdvancedArSetup && (
+      {showAdvancedArSetup && activeCameraOwner === 'ar-setup' && (
         <AdvancedArSetupModal
           project={arTargetProject}
           allProjects={projects}
@@ -1822,27 +1894,25 @@ export default function Home() {
           setup={pendingTraceSetup}
           projectName={activeProject?.name ?? null}
           readiness={arTraceReadiness}
-          preparedArContext={preparedArTraceContext}
           onSelectStandardTrace={() => {
             const selected = pendingTraceSetup;
             setPendingTraceSetup(null);
-            setPreparedArTraceContext(null);
+            setActiveArTraceContext(null);
+            setShowAdvancedArSetup(false);
             setTraceSetup(selected);
           }}
           onSelectArTrace={(context) => {
-            setPreparedArTraceContext(context);
-          }}
-          onBackFromArPlaceholder={() => {
-            setPreparedArTraceContext(null);
+            setPendingTraceSetup(null);
+            setTraceSetup(null);
+            setShowAdvancedArSetup(false);
+            setActiveArTraceContext(context);
           }}
           onOpenAdvancedArSetup={() => {
             setPendingTraceSetup(null);
-            setPreparedArTraceContext(null);
             handleOpenAdvancedArForProject(activeProject);
           }}
           onClose={() => {
             setPendingTraceSetup(null);
-            setPreparedArTraceContext(null);
           }}
         />
       )}

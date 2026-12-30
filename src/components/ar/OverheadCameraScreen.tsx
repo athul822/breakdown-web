@@ -31,6 +31,7 @@ import {
   RotateCcw,
   Scan,
   ShieldAlert,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import {
@@ -38,6 +39,7 @@ import {
   ArBoardDetectionController,
   ArDetectionDiagnosticsRecorder,
   ArRegistrationBoard,
+  ArTracePresentationMode,
   BoardAlignmentDiagnostics,
   BoardDetectionResult,
   BoardDetectionStatus,
@@ -71,6 +73,8 @@ import {
   computeVideoDisplayRect,
   confirmManualAlignment,
   createAlignmentValidationSession,
+  createTraceMovementGuard,
+  getArTraceStatusInfo,
   handleCrosshairPointerDown,
   handleCrosshairPointerMove,
   isSupportedReferenceImageFile,
@@ -81,6 +85,7 @@ import {
   resetReferencePlacement,
   selectValidationTarget,
   snapshotClientRect,
+  syncTraceMovementGuard,
   syncValidationSessionWithTracking,
   transformPoint,
 } from '../../ar';
@@ -113,9 +118,19 @@ interface OverheadCameraScreenProps {
   referenceTransform?: ReferenceOverlayTransform | null;
   onReferenceAssetChange?: (next: ReferenceImageAsset | null) => void;
   onReferenceTransformChange?: (next: ReferenceOverlayTransform) => void;
-  /** Return to the Advanced AR setup screen (stops camera cleanly). */
+  /** Optional note displayed near the reference controls (e.g. cumulative layer preview caveat). */
+  referenceNote?: string | null;
+  /** Presentation mode: 'setup' preserves full diagnostics; 'trace' offers a clean artist tracing view. */
+  presentationMode?: ArTracePresentationMode;
+  /** Whether the active board calibration is currently valid (guarded in trace mode). */
+  isCalibrationValid?: boolean;
+  /** Optional plain-language reason when calibration is unavailable. */
+  calibrationUnavailableMessage?: string | null;
+  /** Optional action to open Advanced AR Setup (disposes camera before invoking). */
+  onOpenSetup?: () => void;
+  /** Return to the previous screen (stops camera cleanly). */
   onBack: () => void;
-  /** Close the entire Advanced AR workflow (stops camera cleanly). */
+  /** Close the entire AR workflow (stops camera cleanly). */
   onClose: () => void;
 }
 
@@ -891,9 +906,15 @@ export default function OverheadCameraScreen({
   referenceTransform: controlledReferenceTransform,
   onReferenceAssetChange,
   onReferenceTransformChange,
+  referenceNote = null,
+  presentationMode = 'setup',
+  isCalibrationValid = true,
+  calibrationUnavailableMessage = null,
+  onOpenSetup,
   onBack,
   onClose,
 }: OverheadCameraScreenProps) {
+  const isTraceMode = presentationMode === 'trace';
   const activeSurface = drawingSurface ?? board.referenceSurfaceMm;
 
   const videoStageRef = useRef<HTMLDivElement | null>(null);
@@ -919,6 +940,10 @@ export default function OverheadCameraScreen({
   const activeBoardRef = useRef<ArRegistrationBoard>(board);
   const activeSurfaceRef = useRef<DrawingSurfaceGeometry>(activeSurface);
   const activeSurfaceSourceRef = useRef<PaperSurfaceSource>(paperSurfaceSource);
+  const isTraceModeRef = useRef<boolean>(isTraceMode);
+  const isCalibrationValidRef = useRef<boolean>(isCalibrationValid);
+  isTraceModeRef.current = isTraceMode;
+  isCalibrationValidRef.current = isCalibrationValid;
   const showPaperOverlayRef = useRef<boolean>(true);
   const lastUiSignatureRef = useRef<string>('');
   const lastUiPushMsRef = useRef<number>(0);
@@ -1039,7 +1064,10 @@ export default function OverheadCameraScreen({
     const containerH = rect ? rect.height : 0;
 
     const projection = computeReferenceOverlayProjection({
-      alignment: latestAlignmentRef.current,
+      alignment:
+        isTraceModeRef.current && !isCalibrationValidRef.current
+          ? null
+          : latestAlignmentRef.current,
       drawingSurface: activeSurfaceRef.current,
       imageWidthPx: hasDecodedImage && loaded ? loaded.width : 0,
       imageHeightPx: hasDecodedImage && loaded ? loaded.height : 0,
@@ -1147,13 +1175,18 @@ export default function OverheadCameraScreen({
           }
           latestAlignmentRef.current = alignment;
 
-          // Sync Stage 2B.1.1 physical validation session with live tracking / board movement
+          // Sync Stage 2B.1.1 validation / Stage 3.2B passive board-movement guard
           const currentValidation = validationSessionRef.current;
           if (currentValidation) {
-            const nextValidation = syncValidationSessionWithTracking(currentValidation, {
-              alignment,
-              markerCentersPx: extractMarkerCenters(result),
-            });
+            const nextValidation = isTraceModeRef.current
+              ? syncTraceMovementGuard(currentValidation, {
+                  alignment,
+                  markerCentersPx: extractMarkerCenters(result),
+                })
+              : syncValidationSessionWithTracking(currentValidation, {
+                  alignment,
+                  markerCentersPx: extractMarkerCenters(result),
+                });
             if (nextValidation.status === 'invalidated-board-moved') {
               explicitRetakeTargetRef.current = null;
               manualAlignmentRef.current = null;
@@ -1172,6 +1205,7 @@ export default function OverheadCameraScreen({
           }
 
           // Draw overlay immediately via refs without triggering React re-renders
+          // In AR Trace mode, never render the 9 validation target crosshairs.
           const video = videoRef.current;
           const canvas = overlayCanvasRef.current;
           if (video && canvas) {
@@ -1179,11 +1213,11 @@ export default function OverheadCameraScreen({
               canvas,
               video,
               result,
-              alignment,
+              isTraceModeRef.current && !isCalibrationValidRef.current ? null : alignment,
               showPaperOverlayRef.current,
-              validationSessionRef.current,
+              isTraceModeRef.current ? null : validationSessionRef.current,
               renderedCrosshairsRef.current,
-              manualAlignmentRef.current
+              isTraceModeRef.current ? null : manualAlignmentRef.current
             );
           }
 
@@ -1282,14 +1316,35 @@ export default function OverheadCameraScreen({
     activeSurfaceSourceRef.current = paperSurfaceSource;
     alignmentCacheRef.current = null;
     latestAlignmentRef.current = null;
-    validationSessionRef.current = null;
     manualAlignmentRef.current = null;
     manualGrabOffsetCssRef.current = { x: 0, y: 0 };
     setManualAlignment(null);
-    setValidationSession(null);
     setValidationTapFeedback(null);
     setUiAlignment(null);
-  }, [board, activeSurface, paperSurfaceSource]);
+
+    if (isTraceMode && isCalibrationValid) {
+      const guard = createTraceMovementGuard({
+        boardId: board.boardId,
+        drawingSurface: activeSurface,
+        paperSurfaceSource,
+        projectId,
+        calibrationId,
+      });
+      validationSessionRef.current = guard;
+      setValidationSession(guard);
+    } else {
+      validationSessionRef.current = null;
+      setValidationSession(null);
+    }
+  }, [
+    board,
+    activeSurface,
+    paperSurfaceSource,
+    isTraceMode,
+    isCalibrationValid,
+    projectId,
+    calibrationId,
+  ]);
 
   useEffect(() => {
     showPaperOverlayRef.current = showPaperOverlay;
@@ -1300,17 +1355,24 @@ export default function OverheadCameraScreen({
         canvas,
         video,
         latestResultRef.current,
-        latestAlignmentRef.current,
+        isTraceMode && !isCalibrationValid ? null : latestAlignmentRef.current,
         showPaperOverlay,
-        validationSessionRef.current,
+        isTraceMode ? null : validationSessionRef.current,
         renderedCrosshairsRef.current,
-        manualAlignmentRef.current
+        isTraceMode ? null : manualAlignmentRef.current
       );
     }
     const proj = syncReferenceOverlayLayer();
     setUiRefTrackingState(proj.trackingState);
     setUiRefExceedsPaper(proj.exceedsPaperBounds);
-  }, [showPaperOverlay, validationSession, manualAlignment, syncReferenceOverlayLayer]);
+  }, [
+    showPaperOverlay,
+    validationSession,
+    manualAlignment,
+    isTraceMode,
+    isCalibrationValid,
+    syncReferenceOverlayLayer,
+  ]);
 
   // Revoke any locally created blob URLs on unmount
   useEffect(() => {
@@ -1361,16 +1423,37 @@ export default function OverheadCameraScreen({
     latestResultRef.current = null;
     latestAlignmentRef.current = null;
     alignmentCacheRef.current = null;
-    validationSessionRef.current = null;
+    if (isTraceMode && isCalibrationValid) {
+      const guard = createTraceMovementGuard({
+        boardId: board.boardId,
+        drawingSurface: activeSurface,
+        paperSurfaceSource,
+        projectId,
+        calibrationId,
+      });
+      validationSessionRef.current = guard;
+      setValidationSession(guard);
+    } else {
+      validationSessionRef.current = null;
+      setValidationSession(null);
+    }
     manualAlignmentRef.current = null;
     manualGrabOffsetCssRef.current = { x: 0, y: 0 };
     setManualAlignment(null);
-    setValidationSession(null);
     setValidationTapFeedback(null);
     setUiResult(null);
     setUiAlignment(null);
     clearOverlay();
-  }, [board, clearOverlay]);
+  }, [
+    board,
+    activeSurface,
+    paperSurfaceSource,
+    isTraceMode,
+    isCalibrationValid,
+    projectId,
+    calibrationId,
+    clearOverlay,
+  ]);
 
   // Keep detection loop parameters synced
   useEffect(() => {
@@ -1396,11 +1479,13 @@ export default function OverheadCameraScreen({
           canvas,
           video,
           latestResultRef.current,
-          latestAlignmentRef.current,
+          isTraceModeRef.current && !isCalibrationValidRef.current
+            ? null
+            : latestAlignmentRef.current,
           showPaperOverlayRef.current,
-          validationSessionRef.current,
+          isTraceModeRef.current ? null : validationSessionRef.current,
           renderedCrosshairsRef.current,
-          manualAlignmentRef.current
+          isTraceModeRef.current ? null : manualAlignmentRef.current
         );
       }
       syncReferenceOverlayLayer();
@@ -2179,6 +2264,33 @@ export default function OverheadCameraScreen({
     onClose();
   };
 
+  const handleSafeOpenSetup = () => {
+    controllerRef.current?.dispose();
+    cameraServiceRef.current?.dispose();
+    if (videoRef.current) videoRef.current.srcObject = null;
+    onOpenSetup?.();
+  };
+
+  const handleRelockAlignment = useCallback(() => {
+    if (!isTraceMode || !isCalibrationValid) return;
+    alignmentCacheRef.current = null;
+    latestAlignmentRef.current = null;
+    controllerRef.current?.resetStability();
+    const freshGuard = createTraceMovementGuard({
+      boardId: activeBoardRef.current.boardId,
+      drawingSurface: activeSurfaceRef.current,
+      paperSurfaceSource: activeSurfaceSourceRef.current,
+      projectId,
+      calibrationId,
+    });
+    validationSessionRef.current = freshGuard;
+    setValidationSession(freshGuard);
+    setUiAlignment(null);
+    setUiRefTrackingState('acquiring');
+    lastUiSignatureRef.current = '';
+    syncReferenceOverlayLayer();
+  }, [isTraceMode, isCalibrationValid, projectId, calibrationId, syncReferenceOverlayLayer]);
+
   const getCameraMetadata = useCallback((): DiagnosticCameraMetadataInput => {
     const meta = cameraServiceRef.current?.getTrackMetadata();
     const cfg = controllerRef.current?.getConfig();
@@ -2205,8 +2317,29 @@ export default function OverheadCameraScreen({
   }, []);
 
   const statusMeta = useMemo(
-    () => getCameraOrDetectionStatusMeta(cameraState, uiResult, isPaused),
-    [cameraState, uiResult, isPaused]
+    () =>
+      isTraceMode
+        ? getArTraceStatusInfo({
+            cameraStatus: cameraState.status,
+            cameraErrorMessage: cameraState.error?.message ?? null,
+            isPaused,
+            isCalibrationValid,
+            calibrationUnavailableMessage,
+            alignment: uiAlignment,
+            trackingState: uiRefTrackingState,
+            detectedCornerCount: uiResult?.detectedMarkers.length ?? 0,
+          })
+        : getCameraOrDetectionStatusMeta(cameraState, uiResult, isPaused),
+    [
+      isTraceMode,
+      cameraState,
+      isPaused,
+      isCalibrationValid,
+      calibrationUnavailableMessage,
+      uiAlignment,
+      uiRefTrackingState,
+      uiResult,
+    ]
   );
 
   const matchedByCorner = useMemo(() => {
@@ -2250,32 +2383,52 @@ export default function OverheadCameraScreen({
       aria-labelledby="overhead-camera-title"
     >
       {/* Top Bar */}
-      <header className="px-5 py-3 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
+      <header className="px-3.5 sm:px-5 py-2.5 sm:py-3 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-2 sm:gap-4 shrink-0">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
           <button
             type="button"
             onClick={handleSafeBack}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            className="flex items-center gap-1.5 px-2.5 py-2 sm:py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            style={isTraceMode ? { minHeight: '40px' } : undefined}
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Back to Setup</span>
+            <span>{isTraceMode ? 'Back' : 'Back to Setup'}</span>
           </button>
           <div className="min-w-0">
             <h2
               id="overhead-camera-title"
               className="text-sm font-bold text-slate-100 truncate flex items-center gap-2"
             >
-              <Camera className="w-4 h-4 text-amber-500 shrink-0" />
-              <span className="truncate">Overhead Camera Check</span>
-              <span className="text-[10px] font-mono font-normal text-slate-400 tabular-nums shrink-0" title="App version">
-                v{APP_VERSION}
+              {isTraceMode ? (
+                <Scan className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : (
+                <Camera className="w-4 h-4 text-amber-500 shrink-0" />
+              )}
+              <span className="truncate">
+                {isTraceMode ? 'AR Trace' : 'Overhead Camera Check'}
               </span>
+              {!isTraceMode && (
+                <span className="text-[10px] font-mono font-normal text-slate-400 tabular-nums shrink-0" title="App version">
+                  v{APP_VERSION}
+                </span>
+              )}
             </h2>
             <p className="text-[11px] text-slate-400 truncate">
               {board.name}
-              <span className="mx-1.5" aria-hidden="true">·</span>
-              <span className="font-mono text-amber-400">{board.boardId}</span>
-              {projectName ? (
+              {isTraceMode ? (
+                <>
+                  <span className="mx-1.5" aria-hidden="true">·</span>
+                  <span>
+                    {activeSurface.name} ({activeSurface.orientation})
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="mx-1.5" aria-hidden="true">·</span>
+                  <span className="font-mono text-amber-400">{board.boardId}</span>
+                </>
+              )}
+              {projectName && !isTraceMode ? (
                 <>
                   <span className="mx-1.5" aria-hidden="true">·</span>
                   <span>{projectName}</span>
@@ -2285,14 +2438,28 @@ export default function OverheadCameraScreen({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleSafeClose}
-          className="p-2 text-slate-400 hover:text-slate-100 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer shrink-0"
-          aria-label="Close camera screen"
-        >
-          <X className="w-5 h-5" />
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {isTraceMode && onOpenSetup && (
+            <button
+              type="button"
+              onClick={handleSafeOpenSetup}
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+              style={{ minHeight: '38px' }}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400" />
+              <span>AR Setup</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleSafeClose}
+            className="p-2 text-slate-400 hover:text-slate-100 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer shrink-0"
+            aria-label={isTraceMode ? 'Close AR Trace' : 'Close camera screen'}
+            style={isTraceMode ? { minWidth: '40px', minHeight: '40px' } : undefined}
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
       </header>
 
       {/* Main Workspace */}
@@ -2301,7 +2468,11 @@ export default function OverheadCameraScreen({
         <div
           ref={videoStageRef}
           className={`relative w-full shrink-0 lg:shrink lg:flex-1 lg:h-auto lg:max-h-none lg:min-h-[320px] bg-black flex items-center justify-center overflow-hidden ${
-            isTracingMode
+            isTraceMode
+              ? isTracingMode
+                ? 'h-[72dvh] min-h-[340px] max-h-none'
+                : 'h-[58dvh] min-h-[300px] max-h-[620px]'
+              : isTracingMode
               ? 'h-[66vh] min-h-[320px] max-h-none'
               : 'h-[46vh] min-h-[260px] max-h-[480px]'
           }`}
@@ -2352,6 +2523,7 @@ export default function OverheadCameraScreen({
             onPointerUp={handleOverlayPointerUp}
             onPointerCancel={handleOverlayPointerCancel}
             className={`absolute inset-0 w-full h-full ${
+              !isTraceMode &&
               validationSession?.status === 'active' &&
               validationSession.activeTargetId &&
               cameraState.status === 'active'
@@ -2362,8 +2534,78 @@ export default function OverheadCameraScreen({
             }`}
           />
 
-          {/* Tracing Mode Status Banner (warns artist immediately if tracking is lost) */}
-          {cameraState.status === 'active' &&
+          {/* Stage 3.2B AR Trace Live Status Pill & Board Movement Recovery */}
+          {isTraceMode && cameraState.status === 'active' && isCalibrationValid && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 max-w-[calc(100%-24px)] flex flex-col items-center gap-2 z-10">
+              <div
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-[11px] font-bold shadow-lg whitespace-nowrap pointer-events-none ${
+                  statusMeta.tone === 'emerald'
+                    ? 'bg-emerald-950/92 border-emerald-500/70 text-emerald-100'
+                    : statusMeta.tone === 'red'
+                    ? 'bg-red-950/92 border-red-500/75 text-red-100'
+                    : statusMeta.tone === 'amber'
+                    ? 'bg-amber-950/92 border-amber-500/75 text-amber-100'
+                    : 'bg-slate-950/92 border-slate-700 text-slate-200'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    statusMeta.tone === 'emerald'
+                      ? 'bg-emerald-400'
+                      : statusMeta.tone === 'red'
+                      ? 'bg-red-400'
+                      : statusMeta.tone === 'amber'
+                      ? 'bg-amber-400'
+                      : 'bg-slate-400'
+                  }`}
+                />
+                <span>{statusMeta.label}</span>
+              </div>
+
+              {uiRefTrackingState === 'invalidated-board-moved' && (
+                <button
+                  type="button"
+                  onClick={handleRelockAlignment}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold shadow-xl cursor-pointer transition-colors"
+                  style={{ minHeight: '40px' }}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Re-lock Alignment</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Stage 3.2B Calibration Unavailable Guard Overlay */}
+          {isTraceMode && !isCalibrationValid && (
+            <div className="absolute inset-0 z-20 flex items-center justify-center p-6 bg-slate-950/95">
+              <div className="max-w-md w-full text-center space-y-4">
+                <AlertTriangle className="w-10 h-10 text-red-400 mx-auto" />
+                <div className="space-y-1.5">
+                  <h3 className="text-sm font-bold text-slate-100">Calibration unavailable</h3>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    {calibrationUnavailableMessage ||
+                      'This project no longer has a valid saved physical board calibration. Overlay rendering is disabled.'}
+                  </p>
+                </div>
+                {onOpenSetup && (
+                  <button
+                    type="button"
+                    onClick={handleSafeOpenSetup}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg transition-colors cursor-pointer"
+                    style={{ minHeight: '42px' }}
+                  >
+                    <SlidersHorizontal className="w-4 h-4" />
+                    <span>Open Advanced AR Setup</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Tracing Mode Status Banner in Setup mode (warns artist immediately if tracking is lost) */}
+          {!isTraceMode &&
+            cameraState.status === 'active' &&
             isTracingMode &&
             !validationSession &&
             refAsset &&
@@ -2379,10 +2621,10 @@ export default function OverheadCameraScreen({
               </div>
             )}
 
-          {/* Compact Floating Tracing Bar (shown only during Tracing Mode when no validation session is active) */}
+          {/* Compact Floating Tracing Bar */}
           {cameraState.status === 'active' &&
             isTracingMode &&
-            !validationSession &&
+            (isTraceMode ? isCalibrationValid : !validationSession) &&
             refAsset && (
               <div className="absolute bottom-11 left-1/2 -translate-x-1/2 w-[calc(100%-24px)] max-w-md flex items-center gap-2.5 px-3 py-2 rounded-lg bg-slate-950/92 border border-amber-500/60 shadow-xl z-10">
                 <button
@@ -2390,14 +2632,15 @@ export default function OverheadCameraScreen({
                   onClick={() =>
                     setRefTransform({ ...refTransformRef.current, visible: !refTransformRef.current.visible })
                   }
-                  className="p-1.5 rounded bg-slate-900 border border-slate-700 hover:bg-slate-800 text-slate-100 cursor-pointer shrink-0"
+                  className="p-2 sm:p-1.5 rounded bg-slate-900 border border-slate-700 hover:bg-slate-800 text-slate-100 cursor-pointer shrink-0 flex items-center justify-center"
+                  style={isTraceMode ? { minWidth: '40px', minHeight: '40px' } : undefined}
                   aria-label={refTransform.visible ? 'Hide reference overlay' : 'Show reference overlay'}
                   title={refTransform.visible ? 'Hide reference' : 'Show reference'}
                 >
                   {refTransform.visible ? (
-                    <Eye className="w-3.5 h-3.5 text-amber-400" />
+                    <Eye className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400" />
                   ) : (
-                    <EyeOff className="w-3.5 h-3.5 text-slate-500" />
+                    <EyeOff className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-slate-500" />
                   )}
                 </button>
                 <input
@@ -2413,15 +2656,16 @@ export default function OverheadCameraScreen({
                     })
                   }
                   aria-label="Tracing reference opacity"
-                  className="flex-1 h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-amber-500 min-w-[80px]"
+                  className="flex-1 h-2 sm:h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-amber-500 min-w-[80px]"
                 />
-                <span className="text-[11px] font-mono text-amber-400 tabular-nums w-8 text-right shrink-0">
+                <span className="text-[11px] font-mono text-amber-400 tabular-nums w-9 text-right shrink-0">
                   {Math.round(refTransform.opacity * 100)}%
                 </span>
                 <button
                   type="button"
                   onClick={() => setIsTracingMode(false)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-100 cursor-pointer whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1 px-3 sm:px-2.5 py-2 sm:py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-100 cursor-pointer whitespace-nowrap shrink-0"
+                  style={isTraceMode ? { minHeight: '40px' } : undefined}
                 >
                   <Pencil className="w-3 h-3 text-amber-400" />
                   <span>Adjust</span>
@@ -2429,8 +2673,9 @@ export default function OverheadCameraScreen({
               </div>
             )}
 
-          {/* Active Validation Tap / Drag Prompt Banner */}
-          {cameraState.status === 'active' &&
+          {/* Active Validation Tap / Drag Prompt Banner (setup mode only) */}
+          {!isTraceMode &&
+            cameraState.status === 'active' &&
             validationSession?.status === 'active' &&
             validationSession.activeTargetId && (
               <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-lg bg-slate-950/90 border border-fuchsia-500/70 text-[11px] font-semibold text-fuchsia-100 pointer-events-none shadow-lg whitespace-nowrap">
@@ -2453,8 +2698,9 @@ export default function OverheadCameraScreen({
               </div>
             )}
 
-          {/* Manual Alignment Confirmation Bar */}
-          {cameraState.status === 'active' &&
+          {/* Manual Alignment Confirmation Bar (setup mode only) */}
+          {!isTraceMode &&
+            cameraState.status === 'active' &&
             validationSession?.status === 'active' &&
             manualAlignment &&
             manualAlignment.targetId === validationSession.activeTargetId &&
@@ -2487,7 +2733,8 @@ export default function OverheadCameraScreen({
               </div>
             )}
 
-          {cameraState.status === 'active' &&
+          {!isTraceMode &&
+            cameraState.status === 'active' &&
             validationSession?.status === 'paused-tracking-lost' && (
               <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-lg bg-amber-950/90 border border-amber-500/70 text-[11px] font-semibold text-amber-100 pointer-events-none shadow-lg whitespace-nowrap">
                 Validation paused — restore all 4 markers
@@ -2559,7 +2806,8 @@ export default function OverheadCameraScreen({
             </div>
           </section>
 
-          {/* Stability Indicator */}
+          {/* Stability Indicator (setup mode only) */}
+          {!isTraceMode && (
           <section className="space-y-2 pb-4 border-b border-slate-800">
             <div className="flex items-center justify-between text-xs">
               <span className="font-bold text-slate-200">Detection Stability</span>
@@ -2592,6 +2840,7 @@ export default function OverheadCameraScreen({
               </span>
             </div>
           </section>
+          )}
 
           {/* Camera Selection & Controls */}
           <section className="space-y-3 pb-4 border-b border-slate-800">
@@ -2660,6 +2909,7 @@ export default function OverheadCameraScreen({
               </button>
             </div>
 
+            {!isTraceMode && (
             <div className="grid grid-cols-2 gap-2 pt-1">
               <div className="space-y-1">
                 <label
@@ -2702,9 +2952,10 @@ export default function OverheadCameraScreen({
                 </select>
               </div>
             </div>
+            )}
           </section>
 
-          {/* Stage 3 Reference Image Tracing Controls */}
+          {/* Reference Image Tracing Controls (shared across Setup & Trace modes) */}
           <ReferenceTracingPanel
             imageAsset={refAsset}
             imageError={refImageError}
@@ -2723,93 +2974,147 @@ export default function OverheadCameraScreen({
             onToggleTracingMode={() => setIsTracingMode((prev) => !prev)}
           />
 
-          {/* Stage 2B.1 Paper Alignment Preview & Homography Diagnostics */}
-          <AlignmentStatusSection
-            alignment={uiAlignment}
-            paperName={activeSurface.name}
-            paperWidthMm={activeSurface.widthMm}
-            paperHeightMm={activeSurface.heightMm}
-            paperSurfaceSource={paperSurfaceSource}
-            showPaperOverlay={showPaperOverlay}
-            onTogglePaperOverlay={() => setShowPaperOverlay((prev) => !prev)}
-          />
+          {isTraceMode && referenceNote && (
+            <p className="text-[11px] text-slate-400 leading-relaxed -mt-2 px-1">
+              {referenceNote}
+            </p>
+          )}
 
-          {/* Stage 2B.1.1 Physical Alignment Accuracy Test */}
-          <AlignmentValidationPanel
-            boardId={board.boardId}
-            projectName={projectName}
-            drawingSurface={activeSurface}
-            alignment={uiAlignment}
-            session={validationSession}
-            tapFeedback={validationTapFeedback}
-            getLiveMappingGeometry={getLiveMappingGeometry}
-            onStartValidation={handleStartValidation}
-            onCancelValidation={handleCancelValidation}
-            onResetValidation={handleResetValidation}
-            onSelectTarget={handleSelectValidationTarget}
-          />
-
-          {/* Stage 2A.2 Diagnostics & Report Export */}
-          <DiagnosticsPanel
-            recorderRef={recorderRef}
-            latestResultRef={latestResultRef}
-            getCameraMetadata={getCameraMetadata}
-            syncKey={diagSyncKey}
-          />
-
-          {/* Saved Board Corner Match Table */}
-          <section className="space-y-2.5 pb-4 border-b border-slate-800">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-bold text-slate-200">Board Corners</h3>
-              <span className="text-[10px] font-mono text-slate-400">
-                {board.dictionary}
-              </span>
-            </div>
-            <div className="space-y-1.5">
-              {CORNER_ORDER.map((corner) => {
-                const expected = board.markers.find((m) => m.corner === corner)!;
-                const matched = matchedByCorner.get(corner);
-                return (
-                  <div
-                    key={corner}
-                    className={`px-3 py-2 rounded-lg border flex items-center justify-between gap-2 text-xs ${
-                      matched
-                        ? 'bg-emerald-950/20 border-emerald-800/50'
-                        : 'bg-slate-950 border-slate-800'
-                    }`}
+          {/* Trace Mode quick workspace actions */}
+          {isTraceMode && (
+            <section className="space-y-2 pb-4 border-b border-slate-800">
+              <div className="grid grid-cols-1 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPaperOverlay((prev) => !prev)}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 px-3 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                  style={{ minHeight: '42px' }}
+                >
+                  {showPaperOverlay ? (
+                    <Eye className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <EyeOff className="w-3.5 h-3.5 text-slate-500" />
+                  )}
+                  <span>{showPaperOverlay ? 'Hide Paper Outline' : 'Show Paper Outline'}</span>
+                </button>
+                {uiRefTrackingState === 'invalidated-board-moved' && (
+                  <button
+                    type="button"
+                    onClick={handleRelockAlignment}
+                    className="w-full flex items-center justify-center gap-2 py-2.5 px-3 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold rounded-lg transition-colors cursor-pointer"
+                    style={{ minHeight: '42px' }}
                   >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono font-bold text-slate-100">
-                          {corner}
-                        </span>
-                        <span className="text-[11px] text-slate-400 truncate">
-                          {expected.label}
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Re-lock Alignment</span>
+                  </button>
+                )}
+                {onOpenSetup && (
+                  <button
+                    type="button"
+                    onClick={handleSafeOpenSetup}
+                    className="w-full flex items-center justify-center gap-2 py-2.5 px-3 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                    style={{ minHeight: '42px' }}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Open Advanced AR Setup</span>
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* Setup-only diagnostics, validation, and technical corner table */}
+          {!isTraceMode && (
+            <>
+              {/* Stage 2B.1 Paper Alignment Preview & Homography Diagnostics */}
+              <AlignmentStatusSection
+                alignment={uiAlignment}
+                paperName={activeSurface.name}
+                paperWidthMm={activeSurface.widthMm}
+                paperHeightMm={activeSurface.heightMm}
+                paperSurfaceSource={paperSurfaceSource}
+                showPaperOverlay={showPaperOverlay}
+                onTogglePaperOverlay={() => setShowPaperOverlay((prev) => !prev)}
+              />
+
+              {/* Stage 2B.1.1 Physical Alignment Accuracy Test */}
+              <AlignmentValidationPanel
+                boardId={board.boardId}
+                projectName={projectName}
+                drawingSurface={activeSurface}
+                alignment={uiAlignment}
+                session={validationSession}
+                tapFeedback={validationTapFeedback}
+                getLiveMappingGeometry={getLiveMappingGeometry}
+                onStartValidation={handleStartValidation}
+                onCancelValidation={handleCancelValidation}
+                onResetValidation={handleResetValidation}
+                onSelectTarget={handleSelectValidationTarget}
+              />
+
+              {/* Stage 2A.2 Diagnostics & Report Export */}
+              <DiagnosticsPanel
+                recorderRef={recorderRef}
+                latestResultRef={latestResultRef}
+                getCameraMetadata={getCameraMetadata}
+                syncKey={diagSyncKey}
+              />
+
+              {/* Saved Board Corner Match Table */}
+              <section className="space-y-2.5 pb-4 border-b border-slate-800">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold text-slate-200">Board Corners</h3>
+                  <span className="text-[10px] font-mono text-slate-400">
+                    {board.dictionary}
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {CORNER_ORDER.map((corner) => {
+                    const expected = board.markers.find((m) => m.corner === corner)!;
+                    const matched = matchedByCorner.get(corner);
+                    return (
+                      <div
+                        key={corner}
+                        className={`px-3 py-2 rounded-lg border flex items-center justify-between gap-2 text-xs ${
+                          matched
+                            ? 'bg-emerald-950/20 border-emerald-800/50'
+                            : 'bg-slate-950 border-slate-800'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-bold text-slate-100">
+                              {corner}
+                            </span>
+                            <span className="text-[11px] text-slate-400 truncate">
+                              {expected.label}
+                            </span>
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-500 mt-0.5 tabular-nums">
+                            Expected ID #{expected.id}
+                            {matched ? ` · ${Math.round(matched.rotationDeg)}°` : ''}
+                          </div>
+                        </div>
+                        <span
+                          className={`text-[11px] font-semibold shrink-0 ${
+                            matched ? 'text-emerald-400' : 'text-slate-500'
+                          }`}
+                        >
+                          {matched ? 'Detected' : 'Missing'}
                         </span>
                       </div>
-                      <div className="text-[10px] font-mono text-slate-500 mt-0.5 tabular-nums">
-                        Expected ID #{expected.id}
-                        {matched ? ` · ${Math.round(matched.rotationDeg)}°` : ''}
-                      </div>
-                    </div>
-                    <span
-                      className={`text-[11px] font-semibold shrink-0 ${
-                        matched ? 'text-emerald-400' : 'text-slate-500'
-                      }`}
-                    >
-                      {matched ? 'Detected' : 'Missing'}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-            {uiResult?.orientation.boardRotationDeg != null && (
-              <p className="text-[11px] font-mono text-slate-400 tabular-nums">
-                Board angle: {Math.round(uiResult.orientation.boardRotationDeg)}° ·{' '}
-                {uiResult.orientation.isMirrored ? 'Mirrored view' : 'Normal view'}
-              </p>
-            )}
-          </section>
+                    );
+                  })}
+                </div>
+                {uiResult?.orientation.boardRotationDeg != null && (
+                  <p className="text-[11px] font-mono text-slate-400 tabular-nums">
+                    Board angle: {Math.round(uiResult.orientation.boardRotationDeg)}° ·{' '}
+                    {uiResult.orientation.isMirrored ? 'Mirrored view' : 'Normal view'}
+                  </p>
+                )}
+              </section>
+            </>
+          )}
 
           {/* Missing Marker Warning */}
           {uiResult && uiResult.missingMarkers.length > 0 && uiResult.detectedMarkers.length > 0 && (
@@ -2848,15 +3153,17 @@ export default function OverheadCameraScreen({
             </section>
           )}
 
-          {/* Last Successful Detection Timestamp */}
-          <p className="text-[11px] text-slate-500">
-            Last full 4-marker sighting:{' '}
-            <span className="font-mono text-slate-400">
-              {uiResult?.lastDetectedAt
-                ? new Date(uiResult.lastDetectedAt).toLocaleTimeString()
-                : 'None yet'}
-            </span>
-          </p>
+          {/* Last Successful Detection Timestamp (setup mode only) */}
+          {!isTraceMode && (
+            <p className="text-[11px] text-slate-500">
+              Last full 4-marker sighting:{' '}
+              <span className="font-mono text-slate-400">
+                {uiResult?.lastDetectedAt
+                  ? new Date(uiResult.lastDetectedAt).toLocaleTimeString()
+                  : 'None yet'}
+              </span>
+            </p>
+          )}
         </aside>
       </div>
     </div>
