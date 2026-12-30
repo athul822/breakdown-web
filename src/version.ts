@@ -6,4 +6,4 @@
  * Increment this value on each change (e.g. 1.0001 -> 1.0002) so running
  * builds can be verified immediately beside the app title.
  */
-export const APP_VERSION = '1.0006';
+export const APP_VERSION = '1.0007';

@@ -48,6 +48,8 @@ export interface ReferenceImageAsset {
 export type ReferenceOverlayTrackingState =
   | 'aligned'
   | 'acquiring'
+  | 'occluded'
+  | 'recovering'
   | 'holding'
   | 'tracking-lost'
   | 'ambiguous'
@@ -79,6 +81,8 @@ export interface ReferenceOverlayProjection {
   shouldRenderImage: boolean;
   /** True when the placement guide (paper quad + optional image frame) can be rendered safely. */
   shouldRenderGuide: boolean;
+  /** True when the rendered overlay uses the last trusted transform during temporary occlusion. */
+  isHeldProjection?: boolean;
   /** Current semantic tracking state governing overlay trust. */
   trackingState: ReferenceOverlayTrackingState;
   /** Explicit reason when `shouldRenderImage` is false (null when rendered). */

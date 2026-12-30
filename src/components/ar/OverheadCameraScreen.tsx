@@ -39,6 +39,7 @@ import {
   ArBoardDetectionController,
   ArDetectionDiagnosticsRecorder,
   ArRegistrationBoard,
+  ArTraceContinuitySnapshot,
   ArTracePresentationMode,
   BoardAlignmentDiagnostics,
   BoardDetectionResult,
@@ -47,6 +48,7 @@ import {
   CameraServiceState,
   DEFAULT_CROSSHAIR_GRAB_RADIUS_CSS_PX,
   DEFAULT_DETECTION_LOOP_CONFIG,
+  DEFAULT_OCCLUSION_GRACE_PERIOD_MS,
   DiagnosticCameraMetadataInput,
   DrawingSurfaceGeometry,
   LiveMappingGeometrySnapshot,
@@ -73,6 +75,7 @@ import {
   computeVideoDisplayRect,
   confirmManualAlignment,
   createAlignmentValidationSession,
+  createTraceContinuityState,
   createTraceMovementGuard,
   getArTraceStatusInfo,
   handleCrosshairPointerDown,
@@ -88,6 +91,7 @@ import {
   syncTraceMovementGuard,
   syncValidationSessionWithTracking,
   transformPoint,
+  updateTraceContinuity,
 } from '../../ar';
 import { APP_VERSION } from '../../version';
 import AlignmentStatusSection from './AlignmentStatusSection';
@@ -942,6 +946,10 @@ export default function OverheadCameraScreen({
   const activeSurfaceSourceRef = useRef<PaperSurfaceSource>(paperSurfaceSource);
   const isTraceModeRef = useRef<boolean>(isTraceMode);
   const isCalibrationValidRef = useRef<boolean>(isCalibrationValid);
+  const isPausedRef = useRef<boolean>(false);
+  const traceContinuityRef = useRef<ArTraceContinuitySnapshot>(
+    createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS)
+  );
   isTraceModeRef.current = isTraceMode;
   isCalibrationValidRef.current = isCalibrationValid;
   const showPaperOverlayRef = useRef<boolean>(true);
@@ -1004,6 +1012,9 @@ export default function OverheadCameraScreen({
   const [isTracingMode, setIsTracingMode] = useState<boolean>(false);
   const [uiRefTrackingState, setUiRefTrackingState] =
     useState<ReferenceOverlayTrackingState>('tracking-lost');
+  const [uiTraceContinuity, setUiTraceContinuity] = useState<ArTraceContinuitySnapshot>(() =>
+    createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS)
+  );
   const [uiRefExceedsPaper, setUiRefExceedsPaper] = useState<boolean>(false);
 
   const refAssetRef = useRef<ReferenceImageAsset | null>(refAsset);
@@ -1063,6 +1074,20 @@ export default function OverheadCameraScreen({
     const containerW = rect ? rect.width : 0;
     const containerH = rect ? rect.height : 0;
 
+    const continuity = isTraceModeRef.current ? traceContinuityRef.current : null;
+    const heldProjection =
+      continuity &&
+      continuity.canRenderHeldOverlay &&
+      continuity.lastTrustedAlignment &&
+      (continuity.state === 'occluded' ||
+        continuity.state === 'holding' ||
+        continuity.state === 'recovering')
+        ? {
+            state: continuity.state,
+            alignment: continuity.lastTrustedAlignment,
+          }
+        : null;
+
     const projection = computeReferenceOverlayProjection({
       alignment:
         isTraceModeRef.current && !isCalibrationValidRef.current
@@ -1077,6 +1102,7 @@ export default function OverheadCameraScreen({
       containerH,
       fitMode: 'contain',
       validationSession: validationSessionRef.current,
+      heldProjection,
     });
 
     if (clipEl && imgEl) {
@@ -1176,16 +1202,17 @@ export default function OverheadCameraScreen({
           latestAlignmentRef.current = alignment;
 
           // Sync Stage 2B.1.1 validation / Stage 3.2B passive board-movement guard
+          const markerCenters = extractMarkerCenters(result);
           const currentValidation = validationSessionRef.current;
           if (currentValidation) {
             const nextValidation = isTraceModeRef.current
               ? syncTraceMovementGuard(currentValidation, {
                   alignment,
-                  markerCentersPx: extractMarkerCenters(result),
+                  markerCentersPx: markerCenters,
                 })
               : syncValidationSessionWithTracking(currentValidation, {
                   alignment,
-                  markerCentersPx: extractMarkerCenters(result),
+                  markerCentersPx: markerCenters,
                 });
             if (nextValidation.status === 'invalidated-board-moved') {
               explicitRetakeTargetRef.current = null;
@@ -1201,6 +1228,40 @@ export default function OverheadCameraScreen({
               Boolean(nextValidation.baselinePose) !== Boolean(currentValidation.baselinePose)
             ) {
               setValidationSession(nextValidation);
+            }
+          }
+
+          // Advance Stage 3.2B.1 occlusion continuity state machine (AR Trace mode only)
+          if (isTraceModeRef.current) {
+            const frameNowMs = Date.now();
+            const nextContinuity = updateTraceContinuity(traceContinuityRef.current, {
+              nowMs: frameNowMs,
+              cameraStatus: cameraServiceRef.current?.getState().status ?? 'active',
+              isPaused: isPausedRef.current,
+              isCalibrationValid: isCalibrationValidRef.current,
+              alignment,
+              markerCentersPx: markerCenters,
+              visibleMarkerCount: result.detectedMarkers.length,
+              hasOrientationAmbiguity: result.orientation.orientationStatus === 'ambiguous',
+              validationStatus: validationSessionRef.current?.status ?? null,
+            });
+            traceContinuityRef.current = nextContinuity;
+
+            // If partial-marker movement or recovery validation detected movement,
+            // latch the underlying movement guard too so both stay permanently invalidated until re-lock.
+            if (
+              nextContinuity.state === 'moved' &&
+              validationSessionRef.current &&
+              validationSessionRef.current.status !== 'invalidated-board-moved'
+            ) {
+              const latchedGuard: AlignmentValidationSession = {
+                ...validationSessionRef.current,
+                status: 'invalidated-board-moved',
+                invalidationReason:
+                  nextContinuity.movementReason || 'Physical board or camera movement detected.',
+              };
+              validationSessionRef.current = latchedGuard;
+              setValidationSession(latchedGuard);
             }
           }
 
@@ -1226,11 +1287,12 @@ export default function OverheadCameraScreen({
 
           // Update React state only when semantic detection/alignment state changes or at max ~2 Hz
           const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          const cont = traceContinuityRef.current;
           const sig = `${buildResultUiSignature(result)}|aln:${alignment.status}:${
             alignment.valid ? 1 : 0
           }:${alignment.errorCode ?? ''}|ref:${refProjection.trackingState}:${
             refProjection.exceedsPaperBounds ? 1 : 0
-          }`;
+          }|cnt:${isTraceModeRef.current ? cont.state : 'n'}:${cont.canRenderHeldOverlay ? 1 : 0}`;
           if (sig !== lastUiSignatureRef.current || now - lastUiPushMsRef.current >= 500) {
             lastUiSignatureRef.current = sig;
             lastUiPushMsRef.current = now;
@@ -1238,6 +1300,9 @@ export default function OverheadCameraScreen({
             setUiAlignment(alignment);
             setUiRefTrackingState(refProjection.trackingState);
             setUiRefExceedsPaper(refProjection.exceedsPaperBounds);
+            if (isTraceModeRef.current) {
+              setUiTraceContinuity(cont);
+            }
             if (!result.error) {
               setDetectorError(null);
             }
@@ -1277,6 +1342,11 @@ export default function OverheadCameraScreen({
         latestAlignmentRef.current = null;
         alignmentCacheRef.current = null;
         lastUiSignatureRef.current = '';
+        if (isTraceModeRef.current) {
+          const resetCont = createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS);
+          traceContinuityRef.current = resetCont;
+          setUiTraceContinuity(resetCont);
+        }
         setUiResult(null);
         setUiAlignment(null);
         setUiRefTrackingState('tracking-lost');
@@ -1321,6 +1391,10 @@ export default function OverheadCameraScreen({
     setManualAlignment(null);
     setValidationTapFeedback(null);
     setUiAlignment(null);
+
+    const resetCont = createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS);
+    traceContinuityRef.current = resetCont;
+    setUiTraceContinuity(resetCont);
 
     if (isTraceMode && isCalibrationValid) {
       const guard = createTraceMovementGuard({
@@ -1423,6 +1497,9 @@ export default function OverheadCameraScreen({
     latestResultRef.current = null;
     latestAlignmentRef.current = null;
     alignmentCacheRef.current = null;
+    const resetCont = createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS);
+    traceContinuityRef.current = resetCont;
+    setUiTraceContinuity(resetCont);
     if (isTraceMode && isCalibrationValid) {
       const guard = createTraceMovementGuard({
         boardId: board.boardId,
@@ -1647,10 +1724,18 @@ export default function OverheadCameraScreen({
     const controller = controllerRef.current;
     if (!controller) return;
     if (isPaused) {
+      isPausedRef.current = false;
       controller.resume();
       setIsPaused(false);
     } else {
+      isPausedRef.current = true;
       controller.pause();
+      if (isTraceModeRef.current) {
+        const resetCont = createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS);
+        traceContinuityRef.current = resetCont;
+        setUiTraceContinuity(resetCont);
+        syncReferenceOverlayLayer();
+      }
       setIsPaused(true);
     }
   };
@@ -2276,6 +2361,9 @@ export default function OverheadCameraScreen({
     alignmentCacheRef.current = null;
     latestAlignmentRef.current = null;
     controllerRef.current?.resetStability();
+    const freshCont = createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS);
+    traceContinuityRef.current = freshCont;
+    setUiTraceContinuity(freshCont);
     const freshGuard = createTraceMovementGuard({
       boardId: activeBoardRef.current.boardId,
       drawingSurface: activeSurfaceRef.current,
@@ -2328,6 +2416,7 @@ export default function OverheadCameraScreen({
             alignment: uiAlignment,
             trackingState: uiRefTrackingState,
             detectedCornerCount: uiResult?.detectedMarkers.length ?? 0,
+            continuity: uiTraceContinuity,
           })
         : getCameraOrDetectionStatusMeta(cameraState, uiResult, isPaused),
     [
@@ -2339,6 +2428,7 @@ export default function OverheadCameraScreen({
       uiAlignment,
       uiRefTrackingState,
       uiResult,
+      uiTraceContinuity,
     ]
   );
 

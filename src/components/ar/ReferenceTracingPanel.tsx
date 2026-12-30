@@ -77,10 +77,17 @@ function getTrackingBadgeMeta(
         detail: 'Reference hidden until multi-frame board stability lock completes.',
         tone: 'amber',
       };
+    case 'occluded':
     case 'holding':
       return {
-        label: 'Tracking interrupted',
-        detail: 'Reference hidden while a corner marker is briefly obscured.',
+        label: 'Marker temporarily covered',
+        detail: 'Alignment held briefly using the last trusted pose. No movement detected.',
+        tone: 'amber',
+      };
+    case 'recovering':
+      return {
+        label: 'Restoring tracking',
+        detail: 'Verifying marker alignment before resuming live updates.',
         tone: 'amber',
       };
     case 'invalidated-board-moved':

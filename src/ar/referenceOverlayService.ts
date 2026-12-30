@@ -535,6 +535,15 @@ export function computeReferenceOverlayProjection(params: {
   containerH: number;
   fitMode?: VideoFitMode;
   validationSession?: Pick<AlignmentValidationSession, 'status'> | null;
+  /**
+   * Optional Stage 3.2B.1 held projection explicitly authorized by the AR Trace
+   * continuity state machine during brief temporary marker occlusion.
+   * Default (omitted/null) keeps strict live-4-marker-only suppression unchanged.
+   */
+  heldProjection?: {
+    state: 'occluded' | 'holding' | 'recovering';
+    alignment: BoardAlignmentDiagnostics;
+  } | null;
 }): ReferenceOverlayProjection {
   const {
     alignment,
@@ -547,6 +556,7 @@ export function computeReferenceOverlayProjection(params: {
     containerH,
     fitMode = 'contain',
     validationSession = null,
+    heldProjection = null,
   } = params;
 
   const safeTransform = clampReferenceTransform(transform);
@@ -582,34 +592,55 @@ export function computeReferenceOverlayProjection(params: {
   });
 
   // 1. Tracking & safety gate (always checked first so invalid states never render)
-  const gate = evaluateReferenceOverlayTrackingState(alignment, validationSession);
-  if (gate.trackingState !== 'aligned' || !alignment || !alignment.boardToImage || !alignment.paperCornersImagePx) {
-    return baseEmpty(gate.trackingState, gate.suppressionReason ?? 'tracking-lost');
+  const rawGate = evaluateReferenceOverlayTrackingState(alignment, validationSession);
+  const canUseHeldProjection =
+    rawGate.trackingState !== 'invalidated-board-moved' &&
+    rawGate.trackingState !== 'aligned' &&
+    rawGate.trackingState !== 'ambiguous' &&
+    heldProjection != null &&
+    heldProjection.alignment.valid &&
+    heldProjection.alignment.isStableLock &&
+    heldProjection.alignment.boardToImage != null &&
+    heldProjection.alignment.paperCornersImagePx != null;
+
+  const isHeldProjection = canUseHeldProjection;
+  const activeAlignment = canUseHeldProjection ? heldProjection!.alignment : alignment;
+  const activeTrackingState: ReferenceOverlayTrackingState = canUseHeldProjection
+    ? heldProjection!.state
+    : rawGate.trackingState;
+
+  if (
+    (!canUseHeldProjection && rawGate.trackingState !== 'aligned') ||
+    !activeAlignment ||
+    !activeAlignment.boardToImage ||
+    !activeAlignment.paperCornersImagePx
+  ) {
+    return baseEmpty(rawGate.trackingState, rawGate.suppressionReason ?? 'tracking-lost');
   }
 
   // 2. Validate physical paper & display container dimensions
   if (!getPaperCornersMm(drawingSurface)) {
-    return baseEmpty(gate.trackingState, 'invalid-surface');
+    return baseEmpty(activeTrackingState, 'invalid-surface');
   }
   if (
     !isFinitePositive(containerW) ||
     !isFinitePositive(containerH) ||
-    !isFinitePositive(alignment.frameWidth) ||
-    !isFinitePositive(alignment.frameHeight)
+    !isFinitePositive(activeAlignment.frameWidth) ||
+    !isFinitePositive(activeAlignment.frameHeight)
   ) {
-    return baseEmpty(gate.trackingState, 'invalid-container');
+    return baseEmpty(activeTrackingState, 'invalid-container');
   }
 
   const displayRect = computeVideoDisplayRect(
     containerW,
     containerH,
-    alignment.frameWidth,
-    alignment.frameHeight,
+    activeAlignment.frameWidth,
+    activeAlignment.frameHeight,
     fitMode
   );
 
   // Project calibrated paper boundary corners [TL, TR, BR, BL] into CSS display px
-  const paperCornersDisplayPx = alignment.paperCornersImagePx.map((c) =>
+  const paperCornersDisplayPx = activeAlignment.paperCornersImagePx.map((c) =>
     mapImagePointToDisplay(c.imagePx, displayRect)
   ) as QuadPx;
   const cssClipPolygon = formatCssClipPolygon(paperCornersDisplayPx);
@@ -617,14 +648,14 @@ export function computeReferenceOverlayProjection(params: {
   // 3. Validate image asset readiness
   if (!hasImage) {
     return {
-      ...baseEmpty(gate.trackingState, 'no-image'),
+      ...baseEmpty(activeTrackingState, 'no-image'),
       paperCornersDisplayPx,
       cssClipPolygon,
     };
   }
   if (!isFinitePositive(imageWidthPx) || !isFinitePositive(imageHeightPx)) {
     return {
-      ...baseEmpty(gate.trackingState, 'image-invalid'),
+      ...baseEmpty(activeTrackingState, 'image-invalid'),
       paperCornersDisplayPx,
       cssClipPolygon,
     };
@@ -639,7 +670,7 @@ export function computeReferenceOverlayProjection(params: {
   });
   if (!refCorners) {
     return {
-      ...baseEmpty(gate.trackingState, 'invalid-surface'),
+      ...baseEmpty(activeTrackingState, 'invalid-surface'),
       paperCornersDisplayPx,
       cssClipPolygon,
     };
@@ -649,7 +680,7 @@ export function computeReferenceOverlayProjection(params: {
   const mCamToCss = composeImageToDisplayMatrix(displayRect);
   const rawComposite = mulMat3(
     mCamToCss,
-    mulMat3(alignment.boardToImage, refCorners.matrix)
+    mulMat3(activeAlignment.boardToImage, refCorners.matrix)
   );
   const imageToDisplayMatrix = normalizeHomographyForCss(
     rawComposite,
@@ -658,7 +689,7 @@ export function computeReferenceOverlayProjection(params: {
   );
   if (!imageToDisplayMatrix) {
     return {
-      ...baseEmpty(gate.trackingState, 'projective-inversion'),
+      ...baseEmpty(activeTrackingState, 'projective-inversion'),
       baseFittedSizeMm: refCorners.baseFittedSizeMm,
       scaledSizeMm: refCorners.scaledSizeMm,
       imageCornersPaperMm: refCorners.paperMm,
@@ -677,11 +708,11 @@ export function computeReferenceOverlayProjection(params: {
     { x: 0, y: imageHeightPx },
   ];
   const imageCornersImagePxRaw = refCorners.boardMm.map((pt) =>
-    transformPoint(alignment.boardToImage!, { x: pt.xMm, y: pt.yMm })
+    transformPoint(activeAlignment.boardToImage!, { x: pt.xMm, y: pt.yMm })
   );
   if (imageCornersImagePxRaw.some((p) => p === null)) {
     return {
-      ...baseEmpty(gate.trackingState, 'projective-inversion'),
+      ...baseEmpty(activeTrackingState, 'projective-inversion'),
       baseFittedSizeMm: refCorners.baseFittedSizeMm,
       scaledSizeMm: refCorners.scaledSizeMm,
       imageCornersPaperMm: refCorners.paperMm,
@@ -703,7 +734,8 @@ export function computeReferenceOverlayProjection(params: {
   return {
     shouldRenderImage,
     shouldRenderGuide,
-    trackingState: 'aligned',
+    isHeldProjection,
+    trackingState: activeTrackingState,
     suppressionReason: shouldRenderImage ? null : 'hidden-by-user',
     baseFittedSizeMm: refCorners.baseFittedSizeMm,
     scaledSizeMm: refCorners.scaledSizeMm,

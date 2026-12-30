@@ -383,7 +383,7 @@ async function run() {
       { label: 'acquiring', opts: { stable: false, stabilityState: 'acquiring' }, expectedStatus: 'Aligning' },
       { label: 'holding', opts: { stable: false, stabilityState: 'holding' }, expectedStatus: 'Aligning' },
       { label: 'lost-markers', opts: { markerCount: 2, stable: false, stabilityState: 'idle' }, expectedStatus: 'Tracking lost' },
-      { label: 'ambiguous', opts: { orientationStatus: 'ambiguous', stable: false }, expectedStatus: 'Tracking lost' },
+      { label: 'ambiguous', opts: { orientationStatus: 'ambiguous', stable: false }, expectedStatus: 'Tracking lost — reposition the board' },
     ];
 
     for (const tc of cases) {
@@ -452,7 +452,7 @@ async function run() {
       trackingState: proj.trackingState,
       detectedCornerCount: 4,
     });
-    assert.equal(status.label, 'Board movement detected');
+    assert.equal(status.label, 'Board movement detected — recalibration required');
   });
 
   await test('7. Overlay recovers ONLY after re-lock and fresh stable 4-marker confirmation', () => {
