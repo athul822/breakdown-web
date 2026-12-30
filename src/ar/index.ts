@@ -24,3 +24,4 @@ export * from './referenceOverlayTypes';
 export * from './referenceOverlayService';
 export * from './arTraceReadiness';
 export * from './arTraceSession';
+export * from './arTraceLock';

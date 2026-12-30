@@ -31,6 +31,14 @@ import {
   ReferenceOverlayTransform,
 } from '../../ar';
 
+export interface ReferenceTracingLockSummary {
+  isLocked: boolean;
+  label: string;
+  detail: string;
+  tone: 'emerald' | 'amber' | 'red' | 'neutral';
+  accuracyVerified: boolean;
+}
+
 interface ReferenceTracingPanelProps {
   imageAsset: ReferenceImageAsset | null;
   imageError: string | null;
@@ -41,6 +49,8 @@ interface ReferenceTracingPanelProps {
   trackingState: ReferenceOverlayTrackingState;
   exceedsPaperBounds: boolean;
   isTracingMode: boolean;
+  /** Optional lock-mode status override used by AR Trace mode (setup mode omits this). */
+  lockSummary?: ReferenceTracingLockSummary | null;
   onSelectFile: (file: File) => void;
   onUseProjectImage: () => void;
   onRemoveImage: () => void;
@@ -129,6 +139,7 @@ export default function ReferenceTracingPanel({
   trackingState,
   exceedsPaperBounds,
   isTracingMode,
+  lockSummary = null,
   onSelectFile,
   onUseProjectImage,
   onRemoveImage,
@@ -138,7 +149,14 @@ export default function ReferenceTracingPanel({
 }: ReferenceTracingPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const badge = getTrackingBadgeMeta(trackingState, Boolean(imageAsset));
+  const badge =
+    lockSummary && imageAsset
+      ? {
+          label: lockSummary.label,
+          detail: lockSummary.detail,
+          tone: lockSummary.tone,
+        }
+      : getTrackingBadgeMeta(trackingState, Boolean(imageAsset));
   const opacityPct = Math.round(transform.opacity * 100);
   const scalePct = Math.round(transform.scale * 100);
   const offsetXPct = Math.round(transform.offsetXFrac * 100);

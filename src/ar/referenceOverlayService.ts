@@ -751,3 +751,207 @@ export function computeReferenceOverlayProjection(params: {
     offsetMm: refCorners.offsetMm,
   };
 }
+
+/**
+ * Compute the perspective-aligned reference overlay projection EXCLUSIVELY
+ * from an immutable `LockedAlignmentSnapshot`.
+ *
+ * By contract, this function takes NO live alignment, NO marker count, NO
+ * validation session, and NO monitoring status. Temporary marker occlusion,
+ * complete marker loss, movement warnings, and tracking interruptions can
+ * NEVER hide, invalidate, or alter the locked projection.
+ */
+export function computeLockedReferenceOverlayProjection(params: {
+  lockedSnapshot: {
+    readonly drawingSurface: DrawingSurfaceGeometry;
+    readonly boardToImage: Matrix3x3;
+    readonly frameWidth: number;
+    readonly frameHeight: number;
+    readonly paperCornersImagePx: readonly [
+      { readonly imagePx: { readonly x: number; readonly y: number } },
+      { readonly imagePx: { readonly x: number; readonly y: number } },
+      { readonly imagePx: { readonly x: number; readonly y: number } },
+      { readonly imagePx: { readonly x: number; readonly y: number } }
+    ];
+    readonly referenceTransform: ReferenceOverlayTransform;
+  };
+  imageWidthPx: number;
+  imageHeightPx: number;
+  hasImage: boolean;
+  /** Optional user-controlled transform override (opacity/visibility/placement tweaks). */
+  transform?: ReferenceOverlayTransform;
+  containerW: number;
+  containerH: number;
+  fitMode?: VideoFitMode;
+}): ReferenceOverlayProjection {
+  const {
+    lockedSnapshot,
+    imageWidthPx,
+    imageHeightPx,
+    hasImage,
+    containerW,
+    containerH,
+    fitMode = 'contain',
+  } = params;
+  const drawingSurface = lockedSnapshot.drawingSurface;
+  const safeTransform = clampReferenceTransform(
+    params.transform ?? lockedSnapshot.referenceTransform
+  );
+  const offsetMm = {
+    xMm: isFinitePositive(drawingSurface.widthMm)
+      ? safeTransform.offsetXFrac * drawingSurface.widthMm
+      : 0,
+    yMm: isFinitePositive(drawingSurface.heightMm)
+      ? safeTransform.offsetYFrac * drawingSurface.heightMm
+      : 0,
+  };
+
+  const baseEmpty = (
+    suppressionReason: ReferenceOverlaySuppressionReason
+  ): ReferenceOverlayProjection => ({
+    shouldRenderImage: false,
+    shouldRenderGuide: false,
+    isHeldProjection: true,
+    trackingState: 'aligned',
+    suppressionReason,
+    baseFittedSizeMm: null,
+    scaledSizeMm: null,
+    imageCornersPaperMm: null,
+    imageCornersBoardMm: null,
+    imageCornersImagePx: null,
+    imageCornersDisplayPx: null,
+    paperCornersDisplayPx: null,
+    imageToDisplayMatrix: null,
+    cssMatrix3d: null,
+    cssClipPolygon: null,
+    exceedsPaperBounds: false,
+    offsetMm,
+  });
+
+  if (!getPaperCornersMm(drawingSurface)) {
+    return baseEmpty('invalid-surface');
+  }
+  if (
+    !isFinitePositive(containerW) ||
+    !isFinitePositive(containerH) ||
+    !isFinitePositive(lockedSnapshot.frameWidth) ||
+    !isFinitePositive(lockedSnapshot.frameHeight)
+  ) {
+    return baseEmpty('invalid-container');
+  }
+
+  const displayRect = computeVideoDisplayRect(
+    containerW,
+    containerH,
+    lockedSnapshot.frameWidth,
+    lockedSnapshot.frameHeight,
+    fitMode
+  );
+
+  const paperCornersDisplayPx = lockedSnapshot.paperCornersImagePx.map((c) =>
+    mapImagePointToDisplay({ x: c.imagePx.x, y: c.imagePx.y }, displayRect)
+  ) as QuadPx;
+  const cssClipPolygon = formatCssClipPolygon(paperCornersDisplayPx);
+
+  if (!hasImage) {
+    return {
+      ...baseEmpty('no-image'),
+      paperCornersDisplayPx,
+      cssClipPolygon,
+    };
+  }
+  if (!isFinitePositive(imageWidthPx) || !isFinitePositive(imageHeightPx)) {
+    return {
+      ...baseEmpty('image-invalid'),
+      paperCornersDisplayPx,
+      cssClipPolygon,
+    };
+  }
+
+  const refCorners = computeReferenceCornersMm({
+    imageWidthPx,
+    imageHeightPx,
+    drawingSurface,
+    transform: safeTransform,
+  });
+  if (!refCorners) {
+    return {
+      ...baseEmpty('invalid-surface'),
+      paperCornersDisplayPx,
+      cssClipPolygon,
+    };
+  }
+
+  const mCamToCss = composeImageToDisplayMatrix(displayRect);
+  const rawComposite = mulMat3(
+    mCamToCss,
+    mulMat3(lockedSnapshot.boardToImage, refCorners.matrix)
+  );
+  const imageToDisplayMatrix = normalizeHomographyForCss(
+    rawComposite,
+    imageWidthPx,
+    imageHeightPx
+  );
+  if (!imageToDisplayMatrix) {
+    return {
+      ...baseEmpty('projective-inversion'),
+      baseFittedSizeMm: refCorners.baseFittedSizeMm,
+      scaledSizeMm: refCorners.scaledSizeMm,
+      imageCornersPaperMm: refCorners.paperMm,
+      imageCornersBoardMm: refCorners.boardMm,
+      paperCornersDisplayPx,
+      cssClipPolygon,
+      exceedsPaperBounds: refCorners.exceedsPaperBounds,
+    };
+  }
+
+  const imgCornersPxSrc = [
+    { x: 0, y: 0 },
+    { x: imageWidthPx, y: 0 },
+    { x: imageWidthPx, y: imageHeightPx },
+    { x: 0, y: imageHeightPx },
+  ];
+  const imageCornersImagePxRaw = refCorners.boardMm.map((pt) =>
+    transformPoint(lockedSnapshot.boardToImage, { x: pt.xMm, y: pt.yMm })
+  );
+  if (imageCornersImagePxRaw.some((p) => p === null)) {
+    return {
+      ...baseEmpty('projective-inversion'),
+      baseFittedSizeMm: refCorners.baseFittedSizeMm,
+      scaledSizeMm: refCorners.scaledSizeMm,
+      imageCornersPaperMm: refCorners.paperMm,
+      imageCornersBoardMm: refCorners.boardMm,
+      paperCornersDisplayPx,
+      cssClipPolygon,
+      exceedsPaperBounds: refCorners.exceedsPaperBounds,
+    };
+  }
+  const imageCornersImagePx = imageCornersImagePxRaw as QuadPx;
+  const imageCornersDisplayPx = imgCornersPxSrc.map((pt) => {
+    const mapped = transformPoint(imageToDisplayMatrix, pt);
+    return mapped ?? { x: 0, y: 0 };
+  }) as QuadPx;
+
+  const shouldRenderImage = safeTransform.visible;
+  const shouldRenderGuide = safeTransform.showPlacementGuide && safeTransform.visible;
+
+  return {
+    shouldRenderImage,
+    shouldRenderGuide,
+    isHeldProjection: true,
+    trackingState: 'aligned',
+    suppressionReason: shouldRenderImage ? null : 'hidden-by-user',
+    baseFittedSizeMm: refCorners.baseFittedSizeMm,
+    scaledSizeMm: refCorners.scaledSizeMm,
+    imageCornersPaperMm: refCorners.paperMm,
+    imageCornersBoardMm: refCorners.boardMm,
+    imageCornersImagePx,
+    imageCornersDisplayPx,
+    paperCornersDisplayPx,
+    imageToDisplayMatrix,
+    cssMatrix3d: toCssMatrix3dString(imageToDisplayMatrix),
+    cssClipPolygon,
+    exceedsPaperBounds: refCorners.exceedsPaperBounds,
+    offsetMm: refCorners.offsetMm,
+  };
+}

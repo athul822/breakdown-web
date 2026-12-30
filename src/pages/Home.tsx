@@ -26,6 +26,10 @@ import {
   resolveTraceSetupReferenceImage,
 } from '../ar/arTraceSession';
 import {
+  doesLockMatchScope,
+  type LockedAlignmentSnapshot,
+} from '../ar/arTraceLock';
+import {
   AtomicBoardRequest,
   createLocalArBoardAtomic,
   deleteLocalArBoardSafe,
@@ -514,6 +518,10 @@ export default function Home() {
   const [pendingTraceSetup, setPendingTraceSetup] = useState<TraceSetup | null>(null);
   const [activeArTraceContext, setActiveArTraceContext] =
     useState<PreparedArTraceContext | null>(null);
+  // Active-session locked AR alignment snapshot (scoped strictly to project/board/calibration).
+  // Kept strictly in client session state — no Firestore schema change required.
+  const [sessionArTraceLock, setSessionArTraceLock] =
+    useState<LockedAlignmentSnapshot | null>(null);
   const [pendingSetupHandover, setPendingSetupHandover] = useState<{
     project: BreakdownProject | null;
   } | null>(null);
@@ -1407,16 +1415,25 @@ export default function Home() {
         ? 'The active project or board calibration changed. Open Advanced AR Setup to confirm calibration.'
         : null;
 
+    const activeCalibrationId = `${activeArTraceContext.projectId}:${activeArTraceContext.board.boardId}:${activeArTraceContext.calibration.updatedAt}`;
+    const matchingLock = doesLockMatchScope(sessionArTraceLock, {
+      projectId: activeArTraceContext.projectId,
+      boardId: activeArTraceContext.board.boardId,
+      calibrationId: activeCalibrationId,
+    })
+      ? sessionArTraceLock
+      : null;
+
     return (
       <OverheadCameraScreen
-        key={`ar-trace:${activeArTraceContext.projectId}:${activeArTraceContext.board.boardId}:${activeArTraceContext.calibration.updatedAt}`}
+        key={`ar-trace:${activeCalibrationId}`}
         presentationMode="trace"
         board={activeArTraceContext.board}
         drawingSurface={activeArTraceContext.drawingSurface}
         paperSurfaceSource="project-calibration"
         projectId={activeArTraceContext.projectId}
         projectName={activeProject?.name ?? null}
-        calibrationId={`${activeArTraceContext.projectId}:${activeArTraceContext.board.boardId}:${activeArTraceContext.calibration.updatedAt}`}
+        calibrationId={activeCalibrationId}
         projectReferenceImage={resolvedRef.src}
         projectReferenceName={resolvedRef.name}
         referenceNote={
@@ -1426,6 +1443,8 @@ export default function Home() {
         }
         isCalibrationValid={liveCalibrationValid}
         calibrationUnavailableMessage={calibrationUnavailableMsg}
+        initialLockedAlignment={matchingLock}
+        onLockedAlignmentChange={(nextLock) => setSessionArTraceLock(nextLock)}
         onOpenSetup={() => {
           setActiveArTraceContext(null);
           setPendingSetupHandover({ project: activeProject });

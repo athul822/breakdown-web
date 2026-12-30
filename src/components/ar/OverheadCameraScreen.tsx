@@ -24,6 +24,7 @@ import {
   AlertTriangle,
   Eye,
   EyeOff,
+  Lock,
   Pause,
   Pencil,
   Play,
@@ -39,8 +40,9 @@ import {
   ArBoardDetectionController,
   ArDetectionDiagnosticsRecorder,
   ArRegistrationBoard,
-  ArTraceContinuitySnapshot,
+  ArTraceMonitorState,
   ArTracePresentationMode,
+  ArTraceRealignState,
   BoardAlignmentDiagnostics,
   BoardDetectionResult,
   BoardDetectionStatus,
@@ -48,10 +50,10 @@ import {
   CameraServiceState,
   DEFAULT_CROSSHAIR_GRAB_RADIUS_CSS_PX,
   DEFAULT_DETECTION_LOOP_CONFIG,
-  DEFAULT_OCCLUSION_GRACE_PERIOD_MS,
   DiagnosticCameraMetadataInput,
   DrawingSurfaceGeometry,
   LiveMappingGeometrySnapshot,
+  LockedAlignmentSnapshot,
   ManualAlignmentState,
   MarkerCornerId,
   PaperSurfaceSource,
@@ -65,18 +67,25 @@ import {
   RenderedCrosshairSnapshot,
   ValidationTargetId,
   VisualViewportSnapshot,
+  beginManualRealign,
   buildAlignmentCacheSignature,
   buildCoordinateMappingDiagnostic,
   buildVideoDisplayRectSnapshot,
+  cancelManualRealign,
   computeBoardAlignment,
+  computeLockedReferenceOverlayProjection,
   computeRectDelta,
   computeReferenceOverlayProjection,
   computeRenderedCanvasCssPoint,
   computeVideoDisplayRect,
   confirmManualAlignment,
+  confirmManualRealign,
   createAlignmentValidationSession,
-  createTraceContinuityState,
-  createTraceMovementGuard,
+  createInitialMonitorState,
+  createLockedAlignmentSnapshot,
+  createTraceRealignState,
+  doesLockMatchScope,
+  evaluatePassiveMonitor,
   getArTraceStatusInfo,
   handleCrosshairPointerDown,
   handleCrosshairPointerMove,
@@ -87,11 +96,12 @@ import {
   recordValidationTap,
   resetReferencePlacement,
   selectValidationTarget,
+  setInitialTraceLock,
+  setRealignCandidate,
+  setRealignCandidateError,
   snapshotClientRect,
-  syncTraceMovementGuard,
   syncValidationSessionWithTracking,
   transformPoint,
-  updateTraceContinuity,
 } from '../../ar';
 import { APP_VERSION } from '../../version';
 import AlignmentStatusSection from './AlignmentStatusSection';
@@ -130,6 +140,10 @@ interface OverheadCameraScreenProps {
   isCalibrationValid?: boolean;
   /** Optional plain-language reason when calibration is unavailable. */
   calibrationUnavailableMessage?: string | null;
+  /** Optional session-persisted locked alignment snapshot for AR Trace mode. */
+  initialLockedAlignment?: LockedAlignmentSnapshot | null;
+  /** Callback fired ONLY when the user explicitly locks or confirms a new alignment. */
+  onLockedAlignmentChange?: (next: LockedAlignmentSnapshot | null) => void;
   /** Optional action to open Advanced AR Setup (disposes camera before invoking). */
   onOpenSetup?: () => void;
   /** Return to the previous screen (stops camera cleanly). */
@@ -914,6 +928,8 @@ export default function OverheadCameraScreen({
   presentationMode = 'setup',
   isCalibrationValid = true,
   calibrationUnavailableMessage = null,
+  initialLockedAlignment = null,
+  onLockedAlignmentChange,
   onOpenSetup,
   onBack,
   onClose,
@@ -947,11 +963,28 @@ export default function OverheadCameraScreen({
   const isTraceModeRef = useRef<boolean>(isTraceMode);
   const isCalibrationValidRef = useRef<boolean>(isCalibrationValid);
   const isPausedRef = useRef<boolean>(false);
-  const traceContinuityRef = useRef<ArTraceContinuitySnapshot>(
-    createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS)
+  const cameraStatusRef = useRef<CameraServiceState['status']>('idle');
+  const onLockedAlignmentChangeRef = useRef(onLockedAlignmentChange);
+  const projectIdRef = useRef<string | null>(projectId);
+  const calibrationIdRef = useRef<string | null>(calibrationId);
+  const initialMatchingLock =
+    isTraceMode &&
+    doesLockMatchScope(initialLockedAlignment, {
+      projectId,
+      boardId: board.boardId,
+      calibrationId,
+    })
+      ? initialLockedAlignment
+      : null;
+  const realignStateRef = useRef<ArTraceRealignState>(
+    createTraceRealignState(initialMatchingLock)
   );
+  const traceMonitorRef = useRef<ArTraceMonitorState>(createInitialMonitorState());
   isTraceModeRef.current = isTraceMode;
   isCalibrationValidRef.current = isCalibrationValid;
+  onLockedAlignmentChangeRef.current = onLockedAlignmentChange;
+  projectIdRef.current = projectId;
+  calibrationIdRef.current = calibrationId;
   const showPaperOverlayRef = useRef<boolean>(true);
   const lastUiSignatureRef = useRef<string>('');
   const lastUiPushMsRef = useRef<number>(0);
@@ -1012,8 +1045,11 @@ export default function OverheadCameraScreen({
   const [isTracingMode, setIsTracingMode] = useState<boolean>(false);
   const [uiRefTrackingState, setUiRefTrackingState] =
     useState<ReferenceOverlayTrackingState>('tracking-lost');
-  const [uiTraceContinuity, setUiTraceContinuity] = useState<ArTraceContinuitySnapshot>(() =>
-    createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS)
+  const [uiRealignState, setUiRealignState] = useState<ArTraceRealignState>(() =>
+    createTraceRealignState(initialMatchingLock)
+  );
+  const [uiTraceMonitor, setUiTraceMonitor] = useState<ArTraceMonitorState>(() =>
+    createInitialMonitorState()
   );
   const [uiRefExceedsPaper, setUiRefExceedsPaper] = useState<boolean>(false);
 
@@ -1074,39 +1110,66 @@ export default function OverheadCameraScreen({
     const containerW = rect ? rect.width : 0;
     const containerH = rect ? rect.height : 0;
 
-    const continuity = isTraceModeRef.current ? traceContinuityRef.current : null;
-    const heldProjection =
-      continuity &&
-      continuity.canRenderHeldOverlay &&
-      continuity.lastTrustedAlignment &&
-      (continuity.state === 'occluded' ||
-        continuity.state === 'holding' ||
-        continuity.state === 'recovering')
-        ? {
-            state: continuity.state,
-            alignment: continuity.lastTrustedAlignment,
-          }
-        : null;
+    let projection: ReferenceOverlayProjection;
 
-    const projection = computeReferenceOverlayProjection({
-      alignment:
-        isTraceModeRef.current && !isCalibrationValidRef.current
-          ? null
-          : latestAlignmentRef.current,
-      drawingSurface: activeSurfaceRef.current,
-      imageWidthPx: hasDecodedImage && loaded ? loaded.width : 0,
-      imageHeightPx: hasDecodedImage && loaded ? loaded.height : 0,
-      hasImage: Boolean(currentAsset),
-      transform: refTransformRef.current,
-      containerW,
-      containerH,
-      fitMode: 'contain',
-      validationSession: validationSessionRef.current,
-      heldProjection,
-    });
+    if (isTraceModeRef.current) {
+      const realign = realignStateRef.current;
+      const lockedForDisplay =
+        realign.mode === 'realigning' && realign.candidate
+          ? realign.candidate
+          : realign.activeLock;
+
+      if (lockedForDisplay) {
+        // Authoritative locked projection: strictly independent of live marker
+        // detection, occlusion, tracking loss, and passive movement warnings.
+        projection = computeLockedReferenceOverlayProjection({
+          lockedSnapshot: lockedForDisplay,
+          imageWidthPx: hasDecodedImage && loaded ? loaded.width : 0,
+          imageHeightPx: hasDecodedImage && loaded ? loaded.height : 0,
+          hasImage: Boolean(currentAsset),
+          transform: refTransformRef.current,
+          containerW,
+          containerH,
+          fitMode: 'contain',
+        });
+      } else {
+        // Unlocked initial framing preview before the user taps Lock Alignment.
+        projection = computeReferenceOverlayProjection({
+          alignment: !isCalibrationValidRef.current ? null : latestAlignmentRef.current,
+          drawingSurface: activeSurfaceRef.current,
+          imageWidthPx: hasDecodedImage && loaded ? loaded.width : 0,
+          imageHeightPx: hasDecodedImage && loaded ? loaded.height : 0,
+          hasImage: Boolean(currentAsset),
+          transform: refTransformRef.current,
+          containerW,
+          containerH,
+          fitMode: 'contain',
+          validationSession: null,
+        });
+      }
+    } else {
+      // Advanced AR Setup mode retains strict live-4-marker validation unchanged.
+      projection = computeReferenceOverlayProjection({
+        alignment: latestAlignmentRef.current,
+        drawingSurface: activeSurfaceRef.current,
+        imageWidthPx: hasDecodedImage && loaded ? loaded.width : 0,
+        imageHeightPx: hasDecodedImage && loaded ? loaded.height : 0,
+        hasImage: Boolean(currentAsset),
+        transform: refTransformRef.current,
+        containerW,
+        containerH,
+        fitMode: 'contain',
+        validationSession: validationSessionRef.current,
+      });
+    }
+
+    // Never pretend a frozen/disconnected camera frame is live; keep lock data preserved.
+    const hideOverDisconnectedCamera =
+      isTraceModeRef.current && cameraStatusRef.current !== 'active';
 
     if (clipEl && imgEl) {
       if (
+        !hideOverDisconnectedCamera &&
         projection.shouldRenderImage &&
         hasDecodedImage &&
         loaded &&
@@ -1127,7 +1190,7 @@ export default function OverheadCameraScreen({
     }
 
     if (guideCanvas) {
-      drawReferenceGuideCanvas(guideCanvas, projection);
+      drawReferenceGuideCanvas(guideCanvas, hideOverDisconnectedCamera ? null : projection);
     }
 
     return projection;
@@ -1201,19 +1264,14 @@ export default function OverheadCameraScreen({
           }
           latestAlignmentRef.current = alignment;
 
-          // Sync Stage 2B.1.1 validation / Stage 3.2B passive board-movement guard
+          // Sync Stage 2B.1.1 validation session (setup mode only)
           const markerCenters = extractMarkerCenters(result);
           const currentValidation = validationSessionRef.current;
-          if (currentValidation) {
-            const nextValidation = isTraceModeRef.current
-              ? syncTraceMovementGuard(currentValidation, {
-                  alignment,
-                  markerCentersPx: markerCenters,
-                })
-              : syncValidationSessionWithTracking(currentValidation, {
-                  alignment,
-                  markerCentersPx: markerCenters,
-                });
+          if (!isTraceModeRef.current && currentValidation) {
+            const nextValidation = syncValidationSessionWithTracking(currentValidation, {
+              alignment,
+              markerCentersPx: markerCenters,
+            });
             if (nextValidation.status === 'invalidated-board-moved') {
               explicitRetakeTargetRef.current = null;
               manualAlignmentRef.current = null;
@@ -1231,38 +1289,77 @@ export default function OverheadCameraScreen({
             }
           }
 
-          // Advance Stage 3.2B.1 occlusion continuity state machine (AR Trace mode only)
+          // Stage 3.2B.2 AR Trace: strictly passive monitoring & candidate capture.
+          // NEVER mutates, clears, or replaces `realignStateRef.current.activeLock`.
+          let realignChanged = false;
           if (isTraceModeRef.current) {
-            const frameNowMs = Date.now();
-            const nextContinuity = updateTraceContinuity(traceContinuityRef.current, {
-              nowMs: frameNowMs,
-              cameraStatus: cameraServiceRef.current?.getState().status ?? 'active',
+            const liveCamState = cameraServiceRef.current?.getState();
+            const currentRealign = realignStateRef.current;
+
+            if (currentRealign.mode === 'realigning' && isCalibrationValidRef.current) {
+              if (
+                result.detectedMarkers.length === 4 &&
+                alignment.valid &&
+                alignment.status === 'valid' &&
+                alignment.isStableLock
+              ) {
+                const candidateRes = createLockedAlignmentSnapshot({
+                  boardId: activeBoardRef.current.boardId,
+                  boardName: activeBoardRef.current.name,
+                  projectId: projectIdRef.current,
+                  calibrationId: calibrationIdRef.current,
+                  paperSurfaceSource: activeSurfaceSourceRef.current,
+                  drawingSurface: activeSurfaceRef.current,
+                  alignment,
+                  markerCentersPx: markerCenters,
+                  cameraDeviceId: liveCamState?.activeDeviceId ?? null,
+                  cameraDeviceLabel: liveCamState?.activeDeviceLabel ?? null,
+                  referenceImage: refAssetRef.current,
+                  referenceTransform: refTransformRef.current,
+                });
+                if (candidateRes.ok) {
+                  realignStateRef.current = setRealignCandidate(
+                    currentRealign,
+                    candidateRes.snapshot
+                  );
+                  realignChanged = true;
+                } else {
+                  realignStateRef.current = setRealignCandidateError(
+                    currentRealign,
+                    candidateRes.reason
+                  );
+                  realignChanged = true;
+                }
+              } else if (
+                result.detectedMarkers.length === 4 &&
+                (alignment.status === 'correspondence-invalid' ||
+                  alignment.status === 'homography-invalid' ||
+                  alignment.status === 'ambiguous')
+              ) {
+                realignStateRef.current = setRealignCandidateError(
+                  currentRealign,
+                  alignment.errorMessage ||
+                    'Could not compute a valid candidate alignment from the visible markers.'
+                );
+                realignChanged = true;
+              }
+            }
+
+            const nextMonitor = evaluatePassiveMonitor({
+              lock: realignStateRef.current.activeLock,
+              previousMonitor: traceMonitorRef.current,
+              cameraStatus: liveCamState?.status ?? cameraStatusRef.current,
+              cameraErrorMessage: liveCamState?.error?.message ?? null,
+              cameraDeviceId: liveCamState?.activeDeviceId ?? null,
+              frameWidth: result.frameWidth,
+              frameHeight: result.frameHeight,
               isPaused: isPausedRef.current,
-              isCalibrationValid: isCalibrationValidRef.current,
               alignment,
               markerCentersPx: markerCenters,
               visibleMarkerCount: result.detectedMarkers.length,
-              hasOrientationAmbiguity: result.orientation.orientationStatus === 'ambiguous',
-              validationStatus: validationSessionRef.current?.status ?? null,
+              nowMs: Date.now(),
             });
-            traceContinuityRef.current = nextContinuity;
-
-            // If partial-marker movement or recovery validation detected movement,
-            // latch the underlying movement guard too so both stay permanently invalidated until re-lock.
-            if (
-              nextContinuity.state === 'moved' &&
-              validationSessionRef.current &&
-              validationSessionRef.current.status !== 'invalidated-board-moved'
-            ) {
-              const latchedGuard: AlignmentValidationSession = {
-                ...validationSessionRef.current,
-                status: 'invalidated-board-moved',
-                invalidationReason:
-                  nextContinuity.movementReason || 'Physical board or camera movement detected.',
-              };
-              validationSessionRef.current = latchedGuard;
-              setValidationSession(latchedGuard);
-            }
+            traceMonitorRef.current = nextMonitor;
           }
 
           // Draw overlay immediately via refs without triggering React re-renders
@@ -1285,15 +1382,16 @@ export default function OverheadCameraScreen({
           // Update dedicated Stage 3 reference overlay layer strictly via refs (zero React re-renders)
           const refProjection = syncReferenceOverlayLayer();
 
-          // Update React state only when semantic detection/alignment state changes or at max ~2 Hz
+          // Update React state only when semantic detection/alignment/monitor state changes or at max ~2 Hz
           const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-          const cont = traceContinuityRef.current;
+          const mon = traceMonitorRef.current;
+          const rs = realignStateRef.current;
           const sig = `${buildResultUiSignature(result)}|aln:${alignment.status}:${
             alignment.valid ? 1 : 0
           }:${alignment.errorCode ?? ''}|ref:${refProjection.trackingState}:${
             refProjection.exceedsPaperBounds ? 1 : 0
-          }|cnt:${isTraceModeRef.current ? cont.state : 'n'}:${cont.canRenderHeldOverlay ? 1 : 0}`;
-          if (sig !== lastUiSignatureRef.current || now - lastUiPushMsRef.current >= 500) {
+          }|mon:${isTraceModeRef.current ? `${mon.status}:${mon.accuracyVerified ? 1 : 0}:${rs.mode}:${rs.candidate ? 1 : 0}:${rs.candidateError ?? ''}` : 'n'}`;
+          if (realignChanged || sig !== lastUiSignatureRef.current || now - lastUiPushMsRef.current >= 500) {
             lastUiSignatureRef.current = sig;
             lastUiPushMsRef.current = now;
             setUiResult(result);
@@ -1301,7 +1399,10 @@ export default function OverheadCameraScreen({
             setUiRefTrackingState(refProjection.trackingState);
             setUiRefExceedsPaper(refProjection.exceedsPaperBounds);
             if (isTraceModeRef.current) {
-              setUiTraceContinuity(cont);
+              setUiTraceMonitor(mon);
+              if (realignChanged) {
+                setUiRealignState(rs);
+              }
             }
             if (!result.error) {
               setDetectorError(null);
@@ -1316,6 +1417,7 @@ export default function OverheadCameraScreen({
     controllerRef.current = controller;
 
     const unsubscribe = cameraService.subscribe((next) => {
+      cameraStatusRef.current = next.status;
       setCameraState(next);
       if (next.activeDeviceId) {
         setSelectedDeviceId(next.activeDeviceId);
@@ -1332,6 +1434,25 @@ export default function OverheadCameraScreen({
             // Autoplay may resolve once loadedmetadata fires
           });
         }
+        if (isTraceModeRef.current) {
+          // Camera reconnected — resume monitoring passively without altering activeLock.
+          const nextMon = evaluatePassiveMonitor({
+            lock: realignStateRef.current.activeLock,
+            previousMonitor: traceMonitorRef.current,
+            cameraStatus: 'active',
+            cameraDeviceId: next.activeDeviceId,
+            frameWidth: next.resolution?.width ?? 0,
+            frameHeight: next.resolution?.height ?? 0,
+            isPaused: isPausedRef.current,
+            alignment: latestAlignmentRef.current,
+            markerCentersPx: extractMarkerCenters(latestResultRef.current),
+            visibleMarkerCount: latestResultRef.current?.detectedMarkers.length ?? 0,
+            nowMs: Date.now(),
+          });
+          traceMonitorRef.current = nextMon;
+          setUiTraceMonitor(nextMon);
+          syncReferenceOverlayLayer();
+        }
         controller.start(video);
       } else {
         if (video && video.srcObject) {
@@ -1343,15 +1464,27 @@ export default function OverheadCameraScreen({
         alignmentCacheRef.current = null;
         lastUiSignatureRef.current = '';
         if (isTraceModeRef.current) {
-          const resetCont = createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS);
-          traceContinuityRef.current = resetCont;
-          setUiTraceContinuity(resetCont);
+          // Preserve activeLock strictly intact across camera disconnection/reconnection!
+          const nextMon = evaluatePassiveMonitor({
+            lock: realignStateRef.current.activeLock,
+            previousMonitor: traceMonitorRef.current,
+            cameraStatus: next.status,
+            cameraErrorMessage: next.error?.message ?? null,
+            cameraDeviceId: next.activeDeviceId,
+            isPaused: isPausedRef.current,
+            alignment: null,
+            markerCentersPx: null,
+            visibleMarkerCount: 0,
+            nowMs: Date.now(),
+          });
+          traceMonitorRef.current = nextMon;
+          setUiTraceMonitor(nextMon);
         }
         setUiResult(null);
         setUiAlignment(null);
         setUiRefTrackingState('tracking-lost');
         setUiRefExceedsPaper(false);
-        if (validationSessionRef.current) {
+        if (!isTraceModeRef.current && validationSessionRef.current) {
           const paused = syncValidationSessionWithTracking(validationSessionRef.current, {
             alignment: null,
           });
@@ -1392,20 +1525,31 @@ export default function OverheadCameraScreen({
     setValidationTapFeedback(null);
     setUiAlignment(null);
 
-    const resetCont = createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS);
-    traceContinuityRef.current = resetCont;
-    setUiTraceContinuity(resetCont);
-
-    if (isTraceMode && isCalibrationValid) {
-      const guard = createTraceMovementGuard({
-        boardId: board.boardId,
-        drawingSurface: activeSurface,
-        paperSurfaceSource,
+    if (isTraceMode) {
+      // Preserve activeLock if it belongs to this exact project/board/calibration.
+      const keepExisting = doesLockMatchScope(realignStateRef.current.activeLock, {
         projectId,
+        boardId: board.boardId,
         calibrationId,
       });
-      validationSessionRef.current = guard;
-      setValidationSession(guard);
+      if (!keepExisting) {
+        const nextRealign = createTraceRealignState(null);
+        realignStateRef.current = nextRealign;
+        setUiRealignState(nextRealign);
+      }
+      const nextMon = evaluatePassiveMonitor({
+        lock: realignStateRef.current.activeLock,
+        cameraStatus: cameraStatusRef.current,
+        isPaused: isPausedRef.current,
+        alignment: null,
+        markerCentersPx: null,
+        visibleMarkerCount: 0,
+        nowMs: Date.now(),
+      });
+      traceMonitorRef.current = nextMon;
+      setUiTraceMonitor(nextMon);
+      validationSessionRef.current = null;
+      setValidationSession(null);
     } else {
       validationSessionRef.current = null;
       setValidationSession(null);
@@ -1497,19 +1641,19 @@ export default function OverheadCameraScreen({
     latestResultRef.current = null;
     latestAlignmentRef.current = null;
     alignmentCacheRef.current = null;
-    const resetCont = createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS);
-    traceContinuityRef.current = resetCont;
-    setUiTraceContinuity(resetCont);
-    if (isTraceMode && isCalibrationValid) {
-      const guard = createTraceMovementGuard({
-        boardId: board.boardId,
-        drawingSurface: activeSurface,
-        paperSurfaceSource,
+    if (isTraceMode) {
+      const keepExisting = doesLockMatchScope(realignStateRef.current.activeLock, {
         projectId,
+        boardId: board.boardId,
         calibrationId,
       });
-      validationSessionRef.current = guard;
-      setValidationSession(guard);
+      if (!keepExisting) {
+        const nextRealign = createTraceRealignState(null);
+        realignStateRef.current = nextRealign;
+        setUiRealignState(nextRealign);
+      }
+      validationSessionRef.current = null;
+      setValidationSession(null);
     } else {
       validationSessionRef.current = null;
       setValidationSession(null);
@@ -1520,7 +1664,11 @@ export default function OverheadCameraScreen({
     setValidationTapFeedback(null);
     setUiResult(null);
     setUiAlignment(null);
-    clearOverlay();
+    if (!isTraceMode || !realignStateRef.current.activeLock) {
+      clearOverlay();
+    } else {
+      syncReferenceOverlayLayer();
+    }
   }, [
     board,
     activeSurface,
@@ -1730,13 +1878,24 @@ export default function OverheadCameraScreen({
     } else {
       isPausedRef.current = true;
       controller.pause();
-      if (isTraceModeRef.current) {
-        const resetCont = createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS);
-        traceContinuityRef.current = resetCont;
-        setUiTraceContinuity(resetCont);
-        syncReferenceOverlayLayer();
-      }
       setIsPaused(true);
+    }
+    if (isTraceModeRef.current) {
+      // Pausing monitoring never modifies or clears the locked projection.
+      const nextMon = evaluatePassiveMonitor({
+        lock: realignStateRef.current.activeLock,
+        previousMonitor: traceMonitorRef.current,
+        cameraStatus: cameraStatusRef.current,
+        cameraDeviceId: cameraServiceRef.current?.getState().activeDeviceId ?? null,
+        isPaused: isPausedRef.current,
+        alignment: latestAlignmentRef.current,
+        markerCentersPx: extractMarkerCenters(latestResultRef.current),
+        visibleMarkerCount: latestResultRef.current?.detectedMarkers.length ?? 0,
+        nowMs: Date.now(),
+      });
+      traceMonitorRef.current = nextMon;
+      setUiTraceMonitor(nextMon);
+      syncReferenceOverlayLayer();
     }
   };
 
@@ -2356,28 +2515,108 @@ export default function OverheadCameraScreen({
     onOpenSetup?.();
   };
 
-  const handleRelockAlignment = useCallback(() => {
+  const handleLockInitialAlignment = useCallback(() => {
     if (!isTraceMode || !isCalibrationValid) return;
-    alignmentCacheRef.current = null;
-    latestAlignmentRef.current = null;
-    controllerRef.current?.resetStability();
-    const freshCont = createTraceContinuityState(DEFAULT_OCCLUSION_GRACE_PERIOD_MS);
-    traceContinuityRef.current = freshCont;
-    setUiTraceContinuity(freshCont);
-    const freshGuard = createTraceMovementGuard({
+    const latestAlignment = latestAlignmentRef.current;
+    const latestResult = latestResultRef.current;
+    const liveCamState = cameraServiceRef.current?.getState();
+    const res = createLockedAlignmentSnapshot({
       boardId: activeBoardRef.current.boardId,
-      drawingSurface: activeSurfaceRef.current,
+      boardName: activeBoardRef.current.name,
+      projectId: projectIdRef.current,
+      calibrationId: calibrationIdRef.current,
       paperSurfaceSource: activeSurfaceSourceRef.current,
-      projectId,
-      calibrationId,
+      drawingSurface: activeSurfaceRef.current,
+      alignment: latestAlignment as BoardAlignmentDiagnostics,
+      markerCentersPx: extractMarkerCenters(latestResult),
+      cameraDeviceId: liveCamState?.activeDeviceId ?? null,
+      cameraDeviceLabel: liveCamState?.activeDeviceLabel ?? null,
+      referenceImage: refAssetRef.current,
+      referenceTransform: refTransformRef.current,
     });
-    validationSessionRef.current = freshGuard;
-    setValidationSession(freshGuard);
-    setUiAlignment(null);
-    setUiRefTrackingState('acquiring');
+    if (!res.ok) {
+      const nextMon: ArTraceMonitorState = {
+        ...traceMonitorRef.current,
+        headline: 'Ready to lock alignment',
+        detail: res.reason,
+        tone: 'amber',
+      };
+      traceMonitorRef.current = nextMon;
+      setUiTraceMonitor(nextMon);
+      return;
+    }
+    const nextState = setInitialTraceLock(realignStateRef.current, res.snapshot);
+    realignStateRef.current = nextState;
+    setUiRealignState(nextState);
+    onLockedAlignmentChangeRef.current?.(res.snapshot);
+
+    const nextMon = evaluatePassiveMonitor({
+      lock: res.snapshot,
+      cameraStatus: liveCamState?.status ?? cameraStatusRef.current,
+      cameraDeviceId: liveCamState?.activeDeviceId ?? null,
+      frameWidth: latestResult?.frameWidth ?? res.snapshot.frameWidth,
+      frameHeight: latestResult?.frameHeight ?? res.snapshot.frameHeight,
+      isPaused: isPausedRef.current,
+      alignment: latestAlignment,
+      markerCentersPx: extractMarkerCenters(latestResult),
+      visibleMarkerCount: latestResult?.detectedMarkers.length ?? 0,
+      nowMs: Date.now(),
+    });
+    traceMonitorRef.current = nextMon;
+    setUiTraceMonitor(nextMon);
     lastUiSignatureRef.current = '';
     syncReferenceOverlayLayer();
-  }, [isTraceMode, isCalibrationValid, projectId, calibrationId, syncReferenceOverlayLayer]);
+  }, [isTraceMode, isCalibrationValid, syncReferenceOverlayLayer]);
+
+  const handleBeginRealign = useCallback(() => {
+    if (!isTraceMode || !isCalibrationValid) return;
+    // Never destroys activeLock — preserves previous alignment until confirmed.
+    controllerRef.current?.resetStability();
+    const nextState = beginManualRealign(realignStateRef.current);
+    realignStateRef.current = nextState;
+    setUiRealignState(nextState);
+    lastUiSignatureRef.current = '';
+    syncReferenceOverlayLayer();
+  }, [isTraceMode, isCalibrationValid, syncReferenceOverlayLayer]);
+
+  const handleConfirmRealign = useCallback(() => {
+    if (!isTraceMode) return;
+    const result = confirmManualRealign(realignStateRef.current);
+    realignStateRef.current = result.state;
+    setUiRealignState(result.state);
+    if (!result.ok) {
+      return;
+    }
+    const newLock = result.state.activeLock;
+    onLockedAlignmentChangeRef.current?.(newLock);
+    const liveCamState = cameraServiceRef.current?.getState();
+    const latestResult = latestResultRef.current;
+    const nextMon = evaluatePassiveMonitor({
+      lock: newLock,
+      cameraStatus: liveCamState?.status ?? cameraStatusRef.current,
+      cameraDeviceId: liveCamState?.activeDeviceId ?? null,
+      frameWidth: latestResult?.frameWidth ?? newLock?.frameWidth ?? 0,
+      frameHeight: latestResult?.frameHeight ?? newLock?.frameHeight ?? 0,
+      isPaused: isPausedRef.current,
+      alignment: latestAlignmentRef.current,
+      markerCentersPx: extractMarkerCenters(latestResult),
+      visibleMarkerCount: latestResult?.detectedMarkers.length ?? 0,
+      nowMs: Date.now(),
+    });
+    traceMonitorRef.current = nextMon;
+    setUiTraceMonitor(nextMon);
+    lastUiSignatureRef.current = '';
+    syncReferenceOverlayLayer();
+  }, [isTraceMode, syncReferenceOverlayLayer]);
+
+  const handleCancelRealign = useCallback(() => {
+    if (!isTraceMode) return;
+    const nextState = cancelManualRealign(realignStateRef.current);
+    realignStateRef.current = nextState;
+    setUiRealignState(nextState);
+    lastUiSignatureRef.current = '';
+    syncReferenceOverlayLayer();
+  }, [isTraceMode, syncReferenceOverlayLayer]);
 
   const getCameraMetadata = useCallback((): DiagnosticCameraMetadataInput => {
     const meta = cameraServiceRef.current?.getTrackMetadata();
@@ -2404,33 +2643,38 @@ export default function OverheadCameraScreen({
     };
   }, []);
 
-  const statusMeta = useMemo(
-    () =>
-      isTraceMode
-        ? getArTraceStatusInfo({
-            cameraStatus: cameraState.status,
-            cameraErrorMessage: cameraState.error?.message ?? null,
-            isPaused,
-            isCalibrationValid,
-            calibrationUnavailableMessage,
-            alignment: uiAlignment,
-            trackingState: uiRefTrackingState,
-            detectedCornerCount: uiResult?.detectedMarkers.length ?? 0,
-            continuity: uiTraceContinuity,
-          })
-        : getCameraOrDetectionStatusMeta(cameraState, uiResult, isPaused),
-    [
-      isTraceMode,
-      cameraState,
-      isPaused,
-      isCalibrationValid,
-      calibrationUnavailableMessage,
-      uiAlignment,
-      uiRefTrackingState,
-      uiResult,
-      uiTraceContinuity,
-    ]
-  );
+  const statusMeta = useMemo(() => {
+    if (!isTraceMode) {
+      return getCameraOrDetectionStatusMeta(cameraState, uiResult, isPaused);
+    }
+    if (!isCalibrationValid) {
+      return getArTraceStatusInfo({
+        cameraStatus: cameraState.status,
+        cameraErrorMessage: cameraState.error?.message ?? null,
+        isPaused,
+        isCalibrationValid: false,
+        calibrationUnavailableMessage,
+        alignment: uiAlignment,
+        trackingState: uiRefTrackingState,
+        detectedCornerCount: uiResult?.detectedMarkers.length ?? 0,
+      });
+    }
+    return {
+      label: uiTraceMonitor.headline,
+      detail: uiTraceMonitor.detail,
+      tone: uiTraceMonitor.tone,
+    };
+  }, [
+    isTraceMode,
+    cameraState,
+    uiResult,
+    isPaused,
+    isCalibrationValid,
+    calibrationUnavailableMessage,
+    uiAlignment,
+    uiRefTrackingState,
+    uiTraceMonitor,
+  ]);
 
   const matchedByCorner = useMemo(() => {
     const map = new Map<MarkerCornerId, BoardDetectionResult['detectedMarkers'][number]>();
@@ -2624,44 +2868,114 @@ export default function OverheadCameraScreen({
             }`}
           />
 
-          {/* Stage 3.2B AR Trace Live Status Pill & Board Movement Recovery */}
+          {/* Stage 3.2B.2 AR Trace Persistent Status Pill & Manual Lock / Re-align Controls */}
           {isTraceMode && cameraState.status === 'active' && isCalibrationValid && (
             <div className="absolute top-3 left-1/2 -translate-x-1/2 max-w-[calc(100%-24px)] flex flex-col items-center gap-2 z-10">
-              <div
-                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-[11px] font-bold shadow-lg whitespace-nowrap pointer-events-none ${
-                  statusMeta.tone === 'emerald'
-                    ? 'bg-emerald-950/92 border-emerald-500/70 text-emerald-100'
-                    : statusMeta.tone === 'red'
-                    ? 'bg-red-950/92 border-red-500/75 text-red-100'
-                    : statusMeta.tone === 'amber'
-                    ? 'bg-amber-950/92 border-amber-500/75 text-amber-100'
-                    : 'bg-slate-950/92 border-slate-700 text-slate-200'
-                }`}
-              >
-                <span
-                  className={`w-2 h-2 rounded-full shrink-0 ${
-                    statusMeta.tone === 'emerald'
-                      ? 'bg-emerald-400'
-                      : statusMeta.tone === 'red'
-                      ? 'bg-red-400'
-                      : statusMeta.tone === 'amber'
-                      ? 'bg-amber-400'
-                      : 'bg-slate-400'
-                  }`}
-                />
-                <span>{statusMeta.label}</span>
-              </div>
+              {uiRealignState.mode === 'realigning' ? (
+                <div className="flex flex-col items-center gap-2">
+                  <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border bg-sky-950/92 border-sky-500/75 text-sky-100 text-[11px] font-bold shadow-lg whitespace-nowrap pointer-events-none">
+                    <Scan className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span>
+                      {uiRealignState.candidate
+                        ? 'Candidate ready — confirm to replace lock'
+                        : 'Re-aligning — show all 4 markers'}
+                    </span>
+                  </div>
+                  {uiRealignState.candidateError && (
+                    <div className="px-3 py-1 rounded-lg bg-red-950/92 border border-red-500/70 text-[10px] text-red-100 text-center max-w-xs shadow-lg">
+                      {uiRealignState.candidateError} Previous lock preserved.
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleConfirmRealign}
+                      disabled={!uiRealignState.candidate}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 disabled:cursor-not-allowed text-slate-950 text-xs font-bold shadow-xl cursor-pointer transition-colors"
+                      style={{ minHeight: '40px' }}
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Confirm New Alignment</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCancelRealign}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-600 text-slate-100 text-xs font-semibold shadow-xl cursor-pointer transition-colors"
+                      style={{ minHeight: '40px' }}
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Cancel</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-[11px] font-bold shadow-lg whitespace-nowrap pointer-events-none ${
+                      statusMeta.tone === 'emerald'
+                        ? 'bg-emerald-950/92 border-emerald-500/70 text-emerald-100'
+                        : statusMeta.tone === 'red'
+                        ? 'bg-red-950/92 border-red-500/75 text-red-100'
+                        : statusMeta.tone === 'amber'
+                        ? 'bg-amber-950/92 border-amber-500/75 text-amber-100'
+                        : 'bg-slate-950/92 border-slate-700 text-slate-200'
+                    }`}
+                  >
+                    {uiRealignState.activeLock ? (
+                      <Lock
+                        className={`w-3 h-3 shrink-0 ${
+                          statusMeta.tone === 'emerald'
+                            ? 'text-emerald-400'
+                            : statusMeta.tone === 'red'
+                            ? 'text-red-400'
+                            : statusMeta.tone === 'amber'
+                            ? 'text-amber-400'
+                            : 'text-slate-400'
+                        }`}
+                      />
+                    ) : (
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          statusMeta.tone === 'emerald'
+                            ? 'bg-emerald-400'
+                            : statusMeta.tone === 'red'
+                            ? 'bg-red-400'
+                            : statusMeta.tone === 'amber'
+                            ? 'bg-amber-400'
+                            : 'bg-slate-400'
+                        }`}
+                      />
+                    )}
+                    <span>{statusMeta.label}</span>
+                  </div>
 
-              {uiRefTrackingState === 'invalidated-board-moved' && (
-                <button
-                  type="button"
-                  onClick={handleRelockAlignment}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold shadow-xl cursor-pointer transition-colors"
-                  style={{ minHeight: '40px' }}
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Re-lock Alignment</span>
-                </button>
+                  {!uiRealignState.activeLock &&
+                    uiAlignment?.valid &&
+                    uiAlignment.status === 'valid' &&
+                    uiAlignment.isStableLock && (
+                      <button
+                        type="button"
+                        onClick={handleLockInitialAlignment}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold shadow-xl cursor-pointer transition-colors"
+                        style={{ minHeight: '40px' }}
+                      >
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>Lock Alignment</span>
+                      </button>
+                    )}
+
+                  {uiRealignState.activeLock && uiTraceMonitor.prominentWarning && (
+                    <button
+                      type="button"
+                      onClick={handleBeginRealign}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold shadow-xl cursor-pointer transition-colors"
+                      style={{ minHeight: '40px' }}
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Re-align</span>
+                    </button>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -2845,6 +3159,12 @@ export default function OverheadCameraScreen({
                   <p className="text-xs text-slate-400 leading-relaxed">
                     {statusMeta.detail}
                   </p>
+                  {isTraceMode && uiRealignState.activeLock && (
+                    <p className="text-[11px] font-semibold text-emerald-300 pt-1 flex items-center justify-center gap-1.5">
+                      <Lock className="w-3 h-3 shrink-0" />
+                      <span>Saved alignment preserved — reconnect to resume monitoring.</span>
+                    </p>
+                  )}
                 </div>
                 {cameraState.status !== 'waiting-for-permission' && (
                   <button
@@ -3056,6 +3376,36 @@ export default function OverheadCameraScreen({
             trackingState={uiRefTrackingState}
             exceedsPaperBounds={uiRefExceedsPaper}
             isTracingMode={isTracingMode}
+            lockSummary={
+              isTraceMode
+                ? {
+                    isLocked: Boolean(uiRealignState.activeLock),
+                    label:
+                      uiRealignState.mode === 'realigning'
+                        ? uiRealignState.candidate
+                          ? 'Candidate ready'
+                          : 'Re-aligning'
+                        : uiTraceMonitor.headline,
+                    detail:
+                      uiRealignState.mode === 'realigning'
+                        ? uiRealignState.candidate
+                          ? 'Review the candidate projection and confirm to replace your saved lock.'
+                          : uiRealignState.candidateError ||
+                            'Show all four markers to calculate a new candidate. Your previous lock is preserved.'
+                        : uiTraceMonitor.detail,
+                    tone:
+                      uiRealignState.mode === 'realigning'
+                        ? uiRealignState.candidate
+                          ? 'emerald'
+                          : uiRealignState.candidateError
+                          ? 'red'
+                          : 'amber'
+                        : uiTraceMonitor.tone,
+                    accuracyVerified:
+                      uiRealignState.mode !== 'realigning' && uiTraceMonitor.accuracyVerified,
+                  }
+                : null
+            }
             onSelectFile={handleSelectReferenceFile}
             onUseProjectImage={handleUseProjectReference}
             onRemoveImage={handleRemoveReference}
@@ -3070,10 +3420,65 @@ export default function OverheadCameraScreen({
             </p>
           )}
 
-          {/* Trace Mode quick workspace actions */}
+          {/* Trace Mode Lock & Re-align workspace actions */}
           {isTraceMode && (
             <section className="space-y-2 pb-4 border-b border-slate-800">
               <div className="grid grid-cols-1 gap-2">
+                {uiRealignState.mode === 'realigning' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleConfirmRealign}
+                      disabled={!uiRealignState.candidate}
+                      className="w-full flex items-center justify-center gap-2 py-2.5 px-3 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 disabled:cursor-not-allowed text-slate-950 text-xs font-bold rounded-lg transition-colors cursor-pointer"
+                      style={{ minHeight: '42px' }}
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Confirm New Alignment</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCancelRealign}
+                      className="w-full flex items-center justify-center gap-2 py-2.5 px-3 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                      style={{ minHeight: '42px' }}
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Cancel Re-align</span>
+                    </button>
+                  </>
+                ) : uiRealignState.activeLock ? (
+                  <button
+                    type="button"
+                    onClick={handleBeginRealign}
+                    disabled={!isCalibrationValid}
+                    className={`w-full flex items-center justify-center gap-2 py-2.5 px-3 text-xs font-bold rounded-lg transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                      uiTraceMonitor.prominentWarning
+                        ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                        : 'bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-100'
+                    }`}
+                    style={{ minHeight: '42px' }}
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Re-align</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleLockInitialAlignment}
+                    disabled={
+                      !isCalibrationValid ||
+                      !uiAlignment?.valid ||
+                      uiAlignment.status !== 'valid' ||
+                      !uiAlignment.isStableLock
+                    }
+                    className="w-full flex items-center justify-center gap-2 py-2.5 px-3 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 disabled:cursor-not-allowed text-slate-950 text-xs font-bold rounded-lg transition-colors cursor-pointer"
+                    style={{ minHeight: '42px' }}
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Lock Alignment</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => setShowPaperOverlay((prev) => !prev)}
@@ -3087,17 +3492,6 @@ export default function OverheadCameraScreen({
                   )}
                   <span>{showPaperOverlay ? 'Hide Paper Outline' : 'Show Paper Outline'}</span>
                 </button>
-                {uiRefTrackingState === 'invalidated-board-moved' && (
-                  <button
-                    type="button"
-                    onClick={handleRelockAlignment}
-                    className="w-full flex items-center justify-center gap-2 py-2.5 px-3 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold rounded-lg transition-colors cursor-pointer"
-                    style={{ minHeight: '42px' }}
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Re-lock Alignment</span>
-                  </button>
-                )}
                 {onOpenSetup && (
                   <button
                     type="button"
@@ -3206,18 +3600,21 @@ export default function OverheadCameraScreen({
             </>
           )}
 
-          {/* Missing Marker Warning */}
-          {uiResult && uiResult.missingMarkers.length > 0 && uiResult.detectedMarkers.length > 0 && (
-            <section className="rounded-lg border border-amber-800/60 bg-amber-950/25 p-3 text-[11px] text-amber-200 space-y-1">
-              <div className="font-bold flex items-center gap-1.5">
-                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span>Missing Markers ({uiResult.missingMarkers.length})</span>
-              </div>
-              <p className="text-amber-200/85 font-mono">
-                {uiResult.missingMarkers.map((m) => `${m.corner} (#${m.id})`).join(', ')}
-              </p>
-            </section>
-          )}
+          {/* Missing Marker Warning (suppressed while actively tracing a locked alignment) */}
+          {(!isTraceMode || !uiRealignState.activeLock || uiRealignState.mode === 'realigning') &&
+            uiResult &&
+            uiResult.missingMarkers.length > 0 &&
+            uiResult.detectedMarkers.length > 0 && (
+              <section className="rounded-lg border border-amber-800/60 bg-amber-950/25 p-3 text-[11px] text-amber-200 space-y-1">
+                <div className="font-bold flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>Missing Markers ({uiResult.missingMarkers.length})</span>
+                </div>
+                <p className="text-amber-200/85 font-mono">
+                  {uiResult.missingMarkers.map((m) => `${m.corner} (#${m.id})`).join(', ')}
+                </p>
+              </section>
+            )}
 
           {/* Unknown Marker Warning */}
           {uiResult && uiResult.unknownMarkers.length > 0 && (
