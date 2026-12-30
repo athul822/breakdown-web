@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useMemo, useState, useEffect, useRef, useCallback } from 'react';
 import {
   X,
   Download,
@@ -39,6 +39,9 @@ import {
   resolvePaperDimensions,
   DEFAULT_ARUCO_DICTIONARY,
   DEFAULT_MARKER_OUTER_SIZE_MM,
+  DEFAULT_REFERENCE_OVERLAY_TRANSFORM,
+  ReferenceImageAsset,
+  ReferenceOverlayTransform,
 } from '../../ar';
 import {
   ArProjectCalibration,
@@ -170,10 +173,66 @@ export default function AdvancedArSetupModal({
     text: string;
   } | null>(null);
 
+  // Stage 3 reference image tracing state (kept for the active modal session without mutating project.originalImage)
+  const projectRefImage = workingProject?.originalImage ?? currentStudioState.originalImage ?? null;
+  const projectRefName = workingProject?.name
+    ? workingProject.name
+    : currentStudioState.originalImage
+    ? 'Studio reference'
+    : null;
+  const [tracingRefAsset, setTracingRefAsset] = useState<ReferenceImageAsset | null>(() =>
+    projectRefImage
+      ? {
+          src: projectRefImage,
+          name: projectRefName || 'Project reference',
+          origin: 'project',
+          naturalWidth: 0,
+          naturalHeight: 0,
+        }
+      : null
+  );
+  const [tracingTransform, setTracingTransform] = useState<ReferenceOverlayTransform>(
+    DEFAULT_REFERENCE_OVERLAY_TRANSFORM
+  );
+  const uploadedBlobUrlsRef = useRef<Set<string>>(new Set());
+
+  const handleTracingAssetChange = useCallback((next: ReferenceImageAsset | null) => {
+    setTracingRefAsset((prev) => {
+      if (prev?.origin === 'upload' && prev.src !== next?.src && uploadedBlobUrlsRef.current.has(prev.src)) {
+        URL.revokeObjectURL(prev.src);
+        uploadedBlobUrlsRef.current.delete(prev.src);
+      }
+      if (next?.origin === 'upload' && next.src.startsWith('blob:')) {
+        uploadedBlobUrlsRef.current.add(next.src);
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const urls = uploadedBlobUrlsRef.current;
+    return () => {
+      urls.forEach((url) => URL.revokeObjectURL(url));
+      urls.clear();
+    };
+  }, []);
+
   // Sync if caller switches target project while open
   useEffect(() => {
     setWorkingProject(project);
     setPendingSwitchBoardId(null);
+    if (project?.originalImage) {
+      setTracingRefAsset((prev) => {
+        if (prev?.origin === 'upload') return prev;
+        return {
+          src: project.originalImage,
+          name: project.name || 'Project reference',
+          origin: 'project',
+          naturalWidth: 0,
+          naturalHeight: 0,
+        };
+      });
+    }
     if (project?.arCalibration?.boardId) {
       setSelectedBoardId(project.arCalibration.boardId);
       setCalPaperPreset(project.arCalibration.drawingSurface.presetId);
@@ -629,6 +688,12 @@ export default function AdvancedArSetupModal({
         projectName={workingProject?.name ?? null}
         projectId={workingProject?.id ?? null}
         calibrationId={activeCalibrationId}
+        projectReferenceImage={projectRefImage}
+        projectReferenceName={projectRefName}
+        referenceAsset={tracingRefAsset}
+        referenceTransform={tracingTransform}
+        onReferenceAssetChange={handleTracingAssetChange}
+        onReferenceTransformChange={setTracingTransform}
         onBack={() => setShowCameraScreen(false)}
         onClose={() => {
           setShowCameraScreen(false);

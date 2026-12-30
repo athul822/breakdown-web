@@ -20,3 +20,5 @@ export * from './homographyTypes';
 export * from './homographyService';
 export * from './alignmentValidationTypes';
 export * from './alignmentValidationService';
+export * from './referenceOverlayTypes';
+export * from './referenceOverlayService';

@@ -22,7 +22,10 @@ import {
   Check,
   CheckCircle2,
   AlertTriangle,
+  Eye,
+  EyeOff,
   Pause,
+  Pencil,
   Play,
   RefreshCw,
   RotateCcw,
@@ -50,6 +53,11 @@ import {
   PaperSurfaceSource,
   Point2DPx,
   PointerEventSnapshot,
+  DEFAULT_REFERENCE_OVERLAY_TRANSFORM,
+  ReferenceImageAsset,
+  ReferenceOverlayProjection,
+  ReferenceOverlayTrackingState,
+  ReferenceOverlayTransform,
   RenderedCrosshairSnapshot,
   ValidationTargetId,
   VisualViewportSnapshot,
@@ -58,16 +66,19 @@ import {
   buildVideoDisplayRectSnapshot,
   computeBoardAlignment,
   computeRectDelta,
+  computeReferenceOverlayProjection,
   computeRenderedCanvasCssPoint,
   computeVideoDisplayRect,
   confirmManualAlignment,
   createAlignmentValidationSession,
   handleCrosshairPointerDown,
   handleCrosshairPointerMove,
+  isSupportedReferenceImageFile,
   mapClientPointToImagePx,
   mapImagePointToDisplay,
   recordLatestMappingDiagnostic,
   recordValidationTap,
+  resetReferencePlacement,
   selectValidationTarget,
   snapshotClientRect,
   syncValidationSessionWithTracking,
@@ -77,6 +88,7 @@ import { APP_VERSION } from '../../version';
 import AlignmentStatusSection from './AlignmentStatusSection';
 import AlignmentValidationPanel from './AlignmentValidationPanel';
 import DiagnosticsPanel from './DiagnosticsPanel';
+import ReferenceTracingPanel from './ReferenceTracingPanel';
 
 interface OverheadCameraScreenProps {
   /** The saved reusable physical registration board to recognise. */
@@ -91,6 +103,16 @@ interface OverheadCameraScreenProps {
   projectId?: string | null;
   /** Optional project calibration identifier for linking exported validation reports. */
   calibrationId?: string | null;
+  /** Optional existing project image URL/data URL to reuse for tracing. */
+  projectReferenceImage?: string | null;
+  /** Display name for the project's existing reference image. */
+  projectReferenceName?: string | null;
+  /** Controlled session reference image (persisted across Back/Reopen inside modal). */
+  referenceAsset?: ReferenceImageAsset | null;
+  /** Controlled tracing overlay transform (persisted across Back/Reopen inside modal). */
+  referenceTransform?: ReferenceOverlayTransform | null;
+  onReferenceAssetChange?: (next: ReferenceImageAsset | null) => void;
+  onReferenceTransformChange?: (next: ReferenceOverlayTransform) => void;
   /** Return to the Advanced AR setup screen (stops camera cleanly). */
   onBack: () => void;
   /** Close the entire Advanced AR workflow (stops camera cleanly). */
@@ -299,6 +321,74 @@ function drawPaperAlignmentOverlay(
     ctx.textAlign = 'center';
     ctx.fillText(tag, lx, ly + 0.5);
   }
+  ctx.restore();
+}
+
+/**
+ * Draw subtle paper-relative placement guide (paper edge + dashed reference
+ * image frame) on its own dedicated canvas layer so existing marker and
+ * diagnostic overlays remain completely separate.
+ */
+function drawReferenceGuideCanvas(
+  canvas: HTMLCanvasElement,
+  projection: ReferenceOverlayProjection | null
+): void {
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(1, Math.round(rect.width));
+  const cssH = Math.max(1, Math.round(rect.height));
+  const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+
+  const targetW = Math.round(cssW * dpr);
+  const targetH = Math.round(cssH * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  if (
+    !projection ||
+    !projection.shouldRenderGuide ||
+    !projection.paperCornersDisplayPx ||
+    !projection.imageCornersDisplayPx
+  ) {
+    return;
+  }
+
+  const p = projection.paperCornersDisplayPx;
+  const imgPts = projection.imageCornersDisplayPx;
+
+  ctx.save();
+  // Subtle crisp frame around the physical paper clip region
+  ctx.beginPath();
+  ctx.moveTo(p[0].x, p[0].y);
+  ctx.lineTo(p[1].x, p[1].y);
+  ctx.lineTo(p[2].x, p[2].y);
+  ctx.lineTo(p[3].x, p[3].y);
+  ctx.closePath();
+  ctx.strokeStyle = 'rgba(245, 158, 11, 0.5)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Dashed outline showing full transformed reference image placement bounds
+  // (helps artist see position & rotation even when scaled beyond paper edges)
+  ctx.beginPath();
+  ctx.moveTo(imgPts[0].x, imgPts[0].y);
+  ctx.lineTo(imgPts[1].x, imgPts[1].y);
+  ctx.lineTo(imgPts[2].x, imgPts[2].y);
+  ctx.lineTo(imgPts[3].x, imgPts[3].y);
+  ctx.closePath();
+  ctx.setLineDash([6, 4]);
+  ctx.strokeStyle = projection.exceedsPaperBounds
+    ? 'rgba(251, 191, 36, 0.72)'
+    : 'rgba(253, 224, 71, 0.45)';
+  ctx.lineWidth = 1.25;
+  ctx.stroke();
   ctx.restore();
 }
 
@@ -528,8 +618,13 @@ function drawValidationTargetOverlay(
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
-    // Compact label badge offset below-right of crosshair
-    const label = m ? `${t.id} ${m.errorMm.toFixed(1)}mm` : t.id;
+    // Hide the green measurement label box on recorded targets so adjacent points stay unobstructed
+    if (m && !isActive) {
+      continue;
+    }
+
+    // Compact label badge offset above-right of crosshair
+    const label = t.id;
     const textW = ctx.measureText(label).width;
     const bw = textW + 6;
     const bh = 13;
@@ -790,13 +885,24 @@ export default function OverheadCameraScreen({
   projectName,
   projectId = null,
   calibrationId = null,
+  projectReferenceImage = null,
+  projectReferenceName = null,
+  referenceAsset: controlledReferenceAsset,
+  referenceTransform: controlledReferenceTransform,
+  onReferenceAssetChange,
+  onReferenceTransformChange,
   onBack,
   onClose,
 }: OverheadCameraScreenProps) {
   const activeSurface = drawingSurface ?? board.referenceSurfaceMm;
 
+  const videoStageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  // Dedicated Stage 3 rendering layers (strictly separate from diagnostic overlayCanvasRef)
+  const refClipContainerRef = useRef<HTMLDivElement | null>(null);
+  const refImageElRef = useRef<HTMLImageElement | null>(null);
+  const refGuideCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cameraServiceRef = useRef<CameraService | null>(null);
   const controllerRef = useRef<ArBoardDetectionController | null>(null);
   const recorderRef = useRef<ArDetectionDiagnosticsRecorder | null>(null);
@@ -817,6 +923,72 @@ export default function OverheadCameraScreen({
   const lastUiSignatureRef = useRef<string>('');
   const lastUiPushMsRef = useRef<number>(0);
   const [diagSyncKey, setDiagSyncKey] = useState<string>('');
+
+  // Stage 3 reference image & transform state (supports controlled persistence from AdvancedArSetupModal)
+  const [localRefAsset, setLocalRefAsset] = useState<ReferenceImageAsset | null>(() =>
+    projectReferenceImage
+      ? {
+          src: projectReferenceImage,
+          name: projectReferenceName || 'Project reference',
+          origin: 'project',
+          naturalWidth: 0,
+          naturalHeight: 0,
+        }
+      : null
+  );
+  const [localRefTransform, setLocalRefTransform] = useState<ReferenceOverlayTransform>(
+    DEFAULT_REFERENCE_OVERLAY_TRANSFORM
+  );
+  const localBlobUrlsRef = useRef<Set<string>>(new Set());
+
+  const refAsset =
+    controlledReferenceAsset !== undefined ? controlledReferenceAsset : localRefAsset;
+  const refTransform =
+    controlledReferenceTransform !== undefined && controlledReferenceTransform !== null
+      ? controlledReferenceTransform
+      : localRefTransform;
+
+  const setRefAsset = useCallback(
+    (next: ReferenceImageAsset | null) => {
+      if (onReferenceAssetChange) {
+        onReferenceAssetChange(next);
+      } else {
+        setLocalRefAsset(next);
+      }
+    },
+    [onReferenceAssetChange]
+  );
+
+  const setRefTransform = useCallback(
+    (next: ReferenceOverlayTransform) => {
+      if (onReferenceTransformChange) {
+        onReferenceTransformChange(next);
+      } else {
+        setLocalRefTransform(next);
+      }
+    },
+    [onReferenceTransformChange]
+  );
+
+  const [refImageError, setRefImageError] = useState<string | null>(null);
+  const [refImageLoadedSize, setRefImageLoadedSize] = useState<{
+    src: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [isTracingMode, setIsTracingMode] = useState<boolean>(false);
+  const [uiRefTrackingState, setUiRefTrackingState] =
+    useState<ReferenceOverlayTrackingState>('tracking-lost');
+  const [uiRefExceedsPaper, setUiRefExceedsPaper] = useState<boolean>(false);
+
+  const refAssetRef = useRef<ReferenceImageAsset | null>(refAsset);
+  const refTransformRef = useRef<ReferenceOverlayTransform>(refTransform);
+  const refLoadedSizeRef = useRef<{ src: string; width: number; height: number } | null>(
+    refImageLoadedSize
+  );
+  refAssetRef.current = refAsset;
+  refTransformRef.current = refTransform;
+  refLoadedSizeRef.current = refImageLoadedSize;
 
   const [cameraState, setCameraState] = useState<CameraServiceState>({
     status: 'idle',
@@ -846,6 +1018,67 @@ export default function OverheadCameraScreen({
     DEFAULT_DETECTION_LOOP_CONFIG.stability.requiredConsecutiveFrames
   );
 
+  /**
+   * Synchronize the dedicated Stage 3 reference image & guide canvas layers
+   * directly via DOM refs — zero React re-renders per camera tracking frame.
+   */
+  const syncReferenceOverlayLayer = useCallback((): ReferenceOverlayProjection => {
+    const stageEl = videoStageRef.current;
+    const clipEl = refClipContainerRef.current;
+    const imgEl = refImageElRef.current;
+    const guideCanvas = refGuideCanvasRef.current;
+
+    const currentAsset = refAssetRef.current;
+    const loaded = refLoadedSizeRef.current;
+    const hasDecodedImage = Boolean(
+      currentAsset && loaded && loaded.src === currentAsset.src && loaded.width > 0 && loaded.height > 0
+    );
+
+    const rect = stageEl?.getBoundingClientRect();
+    const containerW = rect ? rect.width : 0;
+    const containerH = rect ? rect.height : 0;
+
+    const projection = computeReferenceOverlayProjection({
+      alignment: latestAlignmentRef.current,
+      drawingSurface: activeSurfaceRef.current,
+      imageWidthPx: hasDecodedImage && loaded ? loaded.width : 0,
+      imageHeightPx: hasDecodedImage && loaded ? loaded.height : 0,
+      hasImage: Boolean(currentAsset),
+      transform: refTransformRef.current,
+      containerW,
+      containerH,
+      fitMode: 'contain',
+      validationSession: validationSessionRef.current,
+    });
+
+    if (clipEl && imgEl) {
+      if (
+        projection.shouldRenderImage &&
+        hasDecodedImage &&
+        loaded &&
+        projection.cssMatrix3d &&
+        projection.cssClipPolygon
+      ) {
+        clipEl.style.display = 'block';
+        clipEl.style.clipPath = projection.cssClipPolygon;
+        imgEl.style.width = `${loaded.width}px`;
+        imgEl.style.height = `${loaded.height}px`;
+        imgEl.style.opacity = String(refTransformRef.current.opacity);
+        imgEl.style.transform = projection.cssMatrix3d;
+      } else {
+        clipEl.style.display = 'none';
+        clipEl.style.clipPath = '';
+        imgEl.style.transform = '';
+      }
+    }
+
+    if (guideCanvas) {
+      drawReferenceGuideCanvas(guideCanvas, projection);
+    }
+
+    return projection;
+  }, []);
+
   // Clear overlay helper
   const clearOverlay = useCallback(() => {
     const canvas = overlayCanvasRef.current;
@@ -853,6 +1086,16 @@ export default function OverheadCameraScreen({
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    const clipEl = refClipContainerRef.current;
+    if (clipEl) {
+      clipEl.style.display = 'none';
+      clipEl.style.clipPath = '';
+    }
+    const guideCanvas = refGuideCanvasRef.current;
+    if (guideCanvas) {
+      const gCtx = guideCanvas.getContext('2d');
+      if (gCtx) gCtx.clearRect(0, 0, guideCanvas.width, guideCanvas.height);
     }
   }, []);
 
@@ -944,16 +1187,23 @@ export default function OverheadCameraScreen({
             );
           }
 
+          // Update dedicated Stage 3 reference overlay layer strictly via refs (zero React re-renders)
+          const refProjection = syncReferenceOverlayLayer();
+
           // Update React state only when semantic detection/alignment state changes or at max ~2 Hz
           const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
           const sig = `${buildResultUiSignature(result)}|aln:${alignment.status}:${
             alignment.valid ? 1 : 0
-          }:${alignment.errorCode ?? ''}`;
+          }:${alignment.errorCode ?? ''}|ref:${refProjection.trackingState}:${
+            refProjection.exceedsPaperBounds ? 1 : 0
+          }`;
           if (sig !== lastUiSignatureRef.current || now - lastUiPushMsRef.current >= 500) {
             lastUiSignatureRef.current = sig;
             lastUiPushMsRef.current = now;
             setUiResult(result);
             setUiAlignment(alignment);
+            setUiRefTrackingState(refProjection.trackingState);
+            setUiRefExceedsPaper(refProjection.exceedsPaperBounds);
             if (!result.error) {
               setDetectorError(null);
             }
@@ -995,6 +1245,8 @@ export default function OverheadCameraScreen({
         lastUiSignatureRef.current = '';
         setUiResult(null);
         setUiAlignment(null);
+        setUiRefTrackingState('tracking-lost');
+        setUiRefExceedsPaper(false);
         if (validationSessionRef.current) {
           const paused = syncValidationSessionWithTracking(validationSessionRef.current, {
             alignment: null,
@@ -1055,7 +1307,49 @@ export default function OverheadCameraScreen({
         manualAlignmentRef.current
       );
     }
-  }, [showPaperOverlay, validationSession, manualAlignment]);
+    const proj = syncReferenceOverlayLayer();
+    setUiRefTrackingState(proj.trackingState);
+    setUiRefExceedsPaper(proj.exceedsPaperBounds);
+  }, [showPaperOverlay, validationSession, manualAlignment, syncReferenceOverlayLayer]);
+
+  // Revoke any locally created blob URLs on unmount
+  useEffect(() => {
+    const urls = localBlobUrlsRef.current;
+    return () => {
+      urls.forEach((url) => URL.revokeObjectURL(url));
+      urls.clear();
+    };
+  }, []);
+
+  // Load/clear reference <img> element whenever selected asset src changes
+  useEffect(() => {
+    const imgEl = refImageElRef.current;
+    if (!imgEl) return;
+    if (!refAsset?.src) {
+      imgEl.removeAttribute('src');
+      setRefImageLoadedSize(null);
+      syncReferenceOverlayLayer();
+      return;
+    }
+    if (imgEl.getAttribute('src') !== refAsset.src) {
+      setRefImageError(null);
+      setRefImageLoadedSize(null);
+      imgEl.src = refAsset.src;
+    } else if (imgEl.complete && imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) {
+      setRefImageLoadedSize({
+        src: refAsset.src,
+        width: imgEl.naturalWidth,
+        height: imgEl.naturalHeight,
+      });
+    }
+  }, [refAsset?.src, syncReferenceOverlayLayer]);
+
+  // Immediately re-project reference layer when controls or decoded image dimensions change
+  useEffect(() => {
+    const proj = syncReferenceOverlayLayer();
+    setUiRefTrackingState(proj.trackingState);
+    setUiRefExceedsPaper(proj.exceedsPaperBounds);
+  }, [refTransform, refImageLoadedSize, isTracingMode, activeSurface, syncReferenceOverlayLayer]);
 
   useEffect(() => {
     const controller = controllerRef.current;
@@ -1092,7 +1386,7 @@ export default function OverheadCameraScreen({
     });
   }, [stabilityFrames]);
 
-  // Redraw overlay smoothly on container resize
+  // Redraw overlays smoothly on container resize (including Android orientation/viewport changes)
   useEffect(() => {
     const handleResize = () => {
       const video = videoRef.current;
@@ -1109,10 +1403,123 @@ export default function OverheadCameraScreen({
           manualAlignmentRef.current
         );
       }
+      syncReferenceOverlayLayer();
     };
     window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, []);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && videoStageRef.current) {
+      observer = new ResizeObserver(handleResize);
+      observer.observe(videoStageRef.current);
+    }
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      observer?.disconnect();
+    };
+  }, [syncReferenceOverlayLayer]);
+
+  const handleRefImageLoad = useCallback(
+    (e: React.SyntheticEvent<HTMLImageElement>) => {
+      const img = e.currentTarget;
+      const current = refAssetRef.current;
+      if (!current || img.getAttribute('src') !== current.src) return;
+      if (img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+        setRefImageError('The selected image has invalid dimensions and cannot be aligned.');
+        setRefImageLoadedSize(null);
+        return;
+      }
+      setRefImageError(null);
+      const nextLoaded = {
+        src: current.src,
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+      };
+      refLoadedSizeRef.current = nextLoaded;
+      setRefImageLoadedSize(nextLoaded);
+      if (current.naturalWidth !== img.naturalWidth || current.naturalHeight !== img.naturalHeight) {
+        setRefAsset({
+          ...current,
+          naturalWidth: img.naturalWidth,
+          naturalHeight: img.naturalHeight,
+        });
+      }
+      void img.decode?.().catch(() => {
+        // Already loaded via onload; safe no-op if decode rejects on older WebViews
+      });
+      syncReferenceOverlayLayer();
+    },
+    [setRefAsset, syncReferenceOverlayLayer]
+  );
+
+  const handleRefImageError = useCallback(() => {
+    const current = refAssetRef.current;
+    if (!current) return;
+    setRefImageLoadedSize(null);
+    refLoadedSizeRef.current = null;
+    setRefImageError(
+      `Could not load "${current.name}". Choose a valid PNG, JPG, or JPEG image.`
+    );
+    syncReferenceOverlayLayer();
+  }, [syncReferenceOverlayLayer]);
+
+  const handleSelectReferenceFile = useCallback(
+    (file: File) => {
+      if (!isSupportedReferenceImageFile(file)) {
+        setRefImageError(
+          `Unsupported file format (${file.name}). Select a PNG, JPG, or JPEG image.`
+        );
+        return;
+      }
+      setRefImageError(null);
+      const objectUrl = URL.createObjectURL(file);
+      if (!onReferenceAssetChange) {
+        localBlobUrlsRef.current.add(objectUrl);
+        if (refAsset?.origin === 'upload' && localBlobUrlsRef.current.has(refAsset.src)) {
+          URL.revokeObjectURL(refAsset.src);
+          localBlobUrlsRef.current.delete(refAsset.src);
+        }
+      }
+      setRefAsset({
+        src: objectUrl,
+        name: file.name,
+        origin: 'upload',
+        naturalWidth: 0,
+        naturalHeight: 0,
+      });
+    },
+    [onReferenceAssetChange, refAsset, setRefAsset]
+  );
+
+  const handleUseProjectReference = useCallback(() => {
+    if (!projectReferenceImage) return;
+    setRefImageError(null);
+    if (!onReferenceAssetChange && refAsset?.origin === 'upload' && localBlobUrlsRef.current.has(refAsset.src)) {
+      URL.revokeObjectURL(refAsset.src);
+      localBlobUrlsRef.current.delete(refAsset.src);
+    }
+    setRefAsset({
+      src: projectReferenceImage,
+      name: projectReferenceName || 'Project reference',
+      origin: 'project',
+      naturalWidth: 0,
+      naturalHeight: 0,
+    });
+  }, [onReferenceAssetChange, projectReferenceImage, projectReferenceName, refAsset, setRefAsset]);
+
+  const handleRemoveReference = useCallback(() => {
+    setRefImageError(null);
+    setIsTracingMode(false);
+    setRefImageLoadedSize(null);
+    refLoadedSizeRef.current = null;
+    if (!onReferenceAssetChange && refAsset?.origin === 'upload' && localBlobUrlsRef.current.has(refAsset.src)) {
+      URL.revokeObjectURL(refAsset.src);
+      localBlobUrlsRef.current.delete(refAsset.src);
+    }
+    setRefAsset(null);
+  }, [onReferenceAssetChange, refAsset, setRefAsset]);
+
+  const handleResetReferencePlacement = useCallback(() => {
+    setRefTransform(resetReferencePlacement(refTransformRef.current));
+  }, [setRefTransform]);
 
   const handleVideoLoadedMetadata = () => {
     const video = videoRef.current;
@@ -1891,7 +2298,15 @@ export default function OverheadCameraScreen({
       {/* Main Workspace */}
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden overscroll-contain">
         {/* Live Video Preview Area */}
-        <div className="relative w-full h-[46vh] min-h-[260px] max-h-[480px] shrink-0 lg:shrink lg:flex-1 lg:h-auto lg:max-h-none lg:min-h-[320px] bg-black flex items-center justify-center overflow-hidden">
+        <div
+          ref={videoStageRef}
+          className={`relative w-full shrink-0 lg:shrink lg:flex-1 lg:h-auto lg:max-h-none lg:min-h-[320px] bg-black flex items-center justify-center overflow-hidden ${
+            isTracingMode
+              ? 'h-[66vh] min-h-[320px] max-h-none'
+              : 'h-[46vh] min-h-[260px] max-h-[480px]'
+          }`}
+        >
+          {/* Layer 1: Live overhead camera feed (untouched) */}
           <video
             ref={videoRef}
             autoPlay
@@ -1902,6 +2317,34 @@ export default function OverheadCameraScreen({
               cameraState.status === 'active' ? 'opacity-100' : 'opacity-0'
             }`}
           />
+
+          {/* Layer 2: Dedicated Stage 3 perspective-aligned reference image (clipped to paper quad) */}
+          <div
+            ref={refClipContainerRef}
+            aria-hidden="true"
+            className="absolute inset-0 pointer-events-none overflow-hidden"
+            style={{ display: 'none' }}
+          >
+            <img
+              ref={refImageElRef}
+              alt=""
+              decoding="async"
+              draggable={false}
+              onLoad={handleRefImageLoad}
+              onError={handleRefImageError}
+              className="absolute top-0 left-0 max-w-none max-h-none select-none pointer-events-none"
+              style={{ transformOrigin: '0 0' }}
+            />
+          </div>
+
+          {/* Layer 2b: Dedicated Stage 3 placement guide canvas (paper edge + dashed image bounds) */}
+          <canvas
+            ref={refGuideCanvasRef}
+            aria-hidden="true"
+            className="absolute inset-0 w-full h-full pointer-events-none"
+          />
+
+          {/* Layer 3: Existing marker, paper boundary, validation crosshair & manual drag canvas */}
           <canvas
             ref={overlayCanvasRef}
             onPointerDown={handleOverlayPointerDown}
@@ -1918,6 +2361,73 @@ export default function OverheadCameraScreen({
                 : 'pointer-events-none'
             }`}
           />
+
+          {/* Tracing Mode Status Banner (warns artist immediately if tracking is lost) */}
+          {cameraState.status === 'active' &&
+            isTracingMode &&
+            !validationSession &&
+            refAsset &&
+            uiRefTrackingState !== 'aligned' && (
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-lg bg-amber-950/92 border border-amber-500/75 text-[11px] font-semibold text-amber-100 pointer-events-none shadow-lg whitespace-nowrap">
+                {uiRefTrackingState === 'invalidated-board-moved'
+                  ? 'Board moved — overlay stopped until re-aligned'
+                  : uiRefTrackingState === 'acquiring'
+                  ? 'Acquiring board lock — reference hidden'
+                  : uiRefTrackingState === 'holding'
+                  ? 'Marker obscured — reference hidden'
+                  : 'Tracking lost — show all 4 markers to align'}
+              </div>
+            )}
+
+          {/* Compact Floating Tracing Bar (shown only during Tracing Mode when no validation session is active) */}
+          {cameraState.status === 'active' &&
+            isTracingMode &&
+            !validationSession &&
+            refAsset && (
+              <div className="absolute bottom-11 left-1/2 -translate-x-1/2 w-[calc(100%-24px)] max-w-md flex items-center gap-2.5 px-3 py-2 rounded-lg bg-slate-950/92 border border-amber-500/60 shadow-xl z-10">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setRefTransform({ ...refTransformRef.current, visible: !refTransformRef.current.visible })
+                  }
+                  className="p-1.5 rounded bg-slate-900 border border-slate-700 hover:bg-slate-800 text-slate-100 cursor-pointer shrink-0"
+                  aria-label={refTransform.visible ? 'Hide reference overlay' : 'Show reference overlay'}
+                  title={refTransform.visible ? 'Hide reference' : 'Show reference'}
+                >
+                  {refTransform.visible ? (
+                    <Eye className="w-3.5 h-3.5 text-amber-400" />
+                  ) : (
+                    <EyeOff className="w-3.5 h-3.5 text-slate-500" />
+                  )}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={Math.round(refTransform.opacity * 100)}
+                  onChange={(e) =>
+                    setRefTransform({
+                      ...refTransformRef.current,
+                      opacity: Number(e.target.value) / 100,
+                    })
+                  }
+                  aria-label="Tracing reference opacity"
+                  className="flex-1 h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-amber-500 min-w-[80px]"
+                />
+                <span className="text-[11px] font-mono text-amber-400 tabular-nums w-8 text-right shrink-0">
+                  {Math.round(refTransform.opacity * 100)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setIsTracingMode(false)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-100 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Pencil className="w-3 h-3 text-amber-400" />
+                  <span>Adjust</span>
+                </button>
+              </div>
+            )}
 
           {/* Active Validation Tap / Drag Prompt Banner */}
           {cameraState.status === 'active' &&
@@ -2193,6 +2703,25 @@ export default function OverheadCameraScreen({
               </div>
             </div>
           </section>
+
+          {/* Stage 3 Reference Image Tracing Controls */}
+          <ReferenceTracingPanel
+            imageAsset={refAsset}
+            imageError={refImageError}
+            hasProjectImage={Boolean(projectReferenceImage)}
+            projectImageName={projectReferenceName ?? null}
+            drawingSurface={activeSurface}
+            transform={refTransform}
+            trackingState={uiRefTrackingState}
+            exceedsPaperBounds={uiRefExceedsPaper}
+            isTracingMode={isTracingMode}
+            onSelectFile={handleSelectReferenceFile}
+            onUseProjectImage={handleUseProjectReference}
+            onRemoveImage={handleRemoveReference}
+            onChangeTransform={setRefTransform}
+            onResetPlacement={handleResetReferencePlacement}
+            onToggleTracingMode={() => setIsTracingMode((prev) => !prev)}
+          />
 
           {/* Stage 2B.1 Paper Alignment Preview & Homography Diagnostics */}
           <AlignmentStatusSection
