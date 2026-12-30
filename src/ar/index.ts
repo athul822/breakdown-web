@@ -22,3 +22,4 @@ export * from './alignmentValidationTypes';
 export * from './alignmentValidationService';
 export * from './referenceOverlayTypes';
 export * from './referenceOverlayService';
+export * from './arTraceReadiness';

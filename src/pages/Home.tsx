@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Layers, Palette as PaletteIcon, HelpCircle, Sliders, Image as ImageIcon, Sparkles, LogIn, LogOut, Cloud, CloudOff, User as UserIcon, FolderOpen, Save, Camera, Scan } from 'lucide-react';
 import Upload from '../components/Upload';
 import Toolbar, { StudioMode, ExportResolution } from '../components/Toolbar';
@@ -15,9 +15,11 @@ import Coach from '../components/Coach';
 import PaletteManager from '../components/PaletteManager';
 import ProjectManager from '../components/ProjectManager';
 import TraceMode, { TraceSetup } from '../components/TraceMode';
+import TraceMethodModal, { PreparedArTraceContext } from '../components/TraceMethodModal';
 import AdvancedArSetupModal from '../components/ar/AdvancedArSetupModal';
 import { BreakdownProject } from '../types/project';
 import { ArRegistrationBoard, ArRegistrationConfig } from '../ar/types';
+import { evaluateArTraceReadiness } from '../ar/arTraceReadiness';
 import {
   AtomicBoardRequest,
   createLocalArBoardAtomic,
@@ -129,6 +131,8 @@ export default function Home() {
   const [projects, setProjects] = useState<BreakdownProject[]>([]);
   const [arBoards, setArBoards] = useState<ArRegistrationBoard[]>([]);
   const [localArLoaded, setLocalArLoaded] = useState<boolean>(false);
+  const [cloudArLoaded, setCloudArLoaded] = useState<boolean>(false);
+  const [arBoardsLoadError, setArBoardsLoadError] = useState<string | null>(null);
   const [showHomeProjectManager, setShowHomeProjectManager] = useState<boolean>(false);
   const [activeProject, setActiveProject] = useState<BreakdownProject | null>(null);
   const [showAdvancedArSetup, setShowAdvancedArSetup] = useState<boolean>(false);
@@ -188,6 +192,8 @@ export default function Home() {
           console.error('Failed to sync local AR boards to Firestore:', err);
         }
         setLocalArLoaded(false);
+        setCloudArLoaded(false);
+        setArBoardsLoadError(null);
       } else {
         // Logged out: load from localStorage
         try {
@@ -206,6 +212,8 @@ export default function Home() {
 
         setArBoards(readLocalArBoards(localStorage));
         setLocalArLoaded(true);
+        setCloudArLoaded(false);
+        setArBoardsLoadError(null);
       }
     });
     return () => unsubscribeAuth();
@@ -232,9 +240,20 @@ export default function Home() {
   // Real-time subscribe to user's reusable AR boards if logged in
   useEffect(() => {
     if (!user) return;
-    const unsubscribeBoards = subscribeToUserArBoards(user.uid, (boards) => {
-      setArBoards(boards);
-    });
+    setCloudArLoaded(false);
+    setArBoardsLoadError(null);
+    const unsubscribeBoards = subscribeToUserArBoards(
+      user.uid,
+      (boards) => {
+        setArBoards(boards);
+        setArBoardsLoadError(null);
+        setCloudArLoaded(true);
+      },
+      (error) => {
+        setArBoardsLoadError(error.message || 'Failed to sync AR registration boards.');
+        setCloudArLoaded(true);
+      }
+    );
     return () => unsubscribeBoards();
   }, [user]);
 
@@ -485,6 +504,25 @@ export default function Home() {
   // Trace Mode State and visible image selector helper
   const [activeTraceSetup, setActiveTraceSetup] = useState<TraceSetup | null>(null);
   const [traceSetup, setTraceSetup] = useState<TraceSetup | null>(null);
+  const [pendingTraceSetup, setPendingTraceSetup] = useState<TraceSetup | null>(null);
+  const [preparedArTraceContext, setPreparedArTraceContext] =
+    useState<PreparedArTraceContext | null>(null);
+
+  const arBoardsLoading = authLoading || (user ? !cloudArLoaded : !localArLoaded);
+
+  const arTraceReadiness = useMemo(
+    () =>
+      evaluateArTraceReadiness(activeProject, arBoards, {
+        boardsLoading: arBoardsLoading,
+        boardsLoadError: arBoardsLoadError,
+      }),
+    [activeProject, arBoards, arBoardsLoading, arBoardsLoadError]
+  );
+
+  const handleRequestOpenTrace = (setup: TraceSetup) => {
+    setPreparedArTraceContext(null);
+    setPendingTraceSetup(setup);
+  };
 
   // Processed Canvas results State
   const [clusteredCanvasUrl, setClusteredCanvasUrl] = useState<string | null>(null);
@@ -1312,6 +1350,8 @@ export default function Home() {
     setAiGuidance(null);
     setAiError(null);
     setActiveTraceSetup(null);
+    setPendingTraceSetup(null);
+    setPreparedArTraceContext(null);
     activeCanvasRef.current = null;
     smoothedCanvasRef.current = null;
   };
@@ -1386,7 +1426,7 @@ export default function Home() {
           onDownloadCurrent={handleDownloadCurrent}
           onDownloadSvg={handleDownloadSvg}
           onDownloadOutline={handleDownloadOutline}
-          onOpenTrace={setTraceSetup}
+          onOpenTrace={handleRequestOpenTrace}
           onOpenAdvancedAr={() => handleOpenAdvancedArForProject(activeProject)}
           onActiveSetupChange={setActiveTraceSetup}
           onBackToUpload={handleBackToUpload}
@@ -1571,9 +1611,9 @@ export default function Home() {
                 <button
                   onClick={() => {
                     if (activeTraceSetup) {
-                      setTraceSetup(activeTraceSetup);
+                      handleRequestOpenTrace(activeTraceSetup);
                     } else if (originalImage) {
-                      setTraceSetup({
+                      handleRequestOpenTrace({
                         imageUrls: [originalImage],
                         originalImageUrl: originalImage,
                         grid: null,
@@ -1630,7 +1670,7 @@ export default function Home() {
                     activeIndex={activeIndex}
                     onSelectIndex={setActiveIndex}
                     imageDimensions={imageDimensions}
-                    onOpenTrace={setTraceSetup}
+                    onOpenTrace={handleRequestOpenTrace}
                     onActiveSetupChange={setActiveTraceSetup}
                     onDownloadPreview={handleDownloadCurrent}
                     onDownloadSvg={handleDownloadSvg}
@@ -1775,6 +1815,35 @@ export default function Home() {
           onDeleteBoard={handleDeleteArBoard}
           onSaveProject={handleSaveArProject}
           onClose={() => setShowAdvancedArSetup(false)}
+        />
+      )}
+      {pendingTraceSetup && (
+        <TraceMethodModal
+          setup={pendingTraceSetup}
+          projectName={activeProject?.name ?? null}
+          readiness={arTraceReadiness}
+          preparedArContext={preparedArTraceContext}
+          onSelectStandardTrace={() => {
+            const selected = pendingTraceSetup;
+            setPendingTraceSetup(null);
+            setPreparedArTraceContext(null);
+            setTraceSetup(selected);
+          }}
+          onSelectArTrace={(context) => {
+            setPreparedArTraceContext(context);
+          }}
+          onBackFromArPlaceholder={() => {
+            setPreparedArTraceContext(null);
+          }}
+          onOpenAdvancedArSetup={() => {
+            setPendingTraceSetup(null);
+            setPreparedArTraceContext(null);
+            handleOpenAdvancedArForProject(activeProject);
+          }}
+          onClose={() => {
+            setPendingTraceSetup(null);
+            setPreparedArTraceContext(null);
+          }}
         />
       )}
     </div>
