@@ -89,6 +89,38 @@ export interface ValidationTargetMeasurement {
   retakeCount: number;
   /** Stage 2B.1.2 diagnostic snapshot captured at the moment of this tap. */
   mappingDiagnostic?: TargetPredictionDiagnostic | null;
+  /** True when the user dragged and confirmed the pink crosshair manually. */
+  manuallyAdjusted?: boolean;
+  /** How this observation was recorded ('tap' by default, 'manual-drag' when dragged & confirmed). */
+  inputMethod?: ValidationInputMethod;
+  /** Original automatically calculated position (native image px) preserved separately when manually adjusted. */
+  originalCalculatedImagePx?: Point2DPx | null;
+  /** Manually adjusted crosshair position (native image px) when confirmed via drag. */
+  manualAdjustedImagePx?: Point2DPx | null;
+  /** Native image px difference: manualAdjustedImagePx - originalCalculatedImagePx. */
+  manualAdjustmentDeltaPx?: { dx: number; dy: number; distance: number } | null;
+  /** Physical mm difference recovered via inverse homography (manualAdjusted - originalCalculated). */
+  manualAdjustmentDeltaMm?: { dxMm: number; dyMm: number; distanceMm: number } | null;
+}
+
+export type ValidationInputMethod = 'tap' | 'manual-drag';
+
+export interface ManualAlignmentState {
+  targetId: ValidationTargetId;
+  /** Original automatically calculated target position in native camera-image px (never overwritten). */
+  originalImagePx: Point2DPx;
+  /** Current manually dragged crosshair position in native camera-image px. */
+  adjustedImagePx: Point2DPx;
+  /** Difference between adjustedImagePx and originalImagePx (adjusted - original). */
+  deltaImagePx: { dx: number; dy: number; distance: number };
+  /** True while the user is actively holding/dragging the crosshair. */
+  isDragging: boolean;
+  /** Active pointerId while dragging (null when released). */
+  pointerId: number | null;
+  /** Pointer type ('mouse' | 'touch' | 'pen') for the most recent drag interaction. */
+  pointerType: string | null;
+  /** ISO timestamp of the latest adjustment update. */
+  updatedAt: string;
 }
 
 export interface ClientRectSnapshot {
@@ -470,6 +502,12 @@ export interface AlignmentValidationExportReport {
     errorPx: number | null;
     retakeCount: number;
     measuredAt: string | null;
+    manuallyAdjusted?: boolean;
+    inputMethod?: ValidationInputMethod | null;
+    originalCalculatedImagePx?: Point2DPx | null;
+    manualAdjustedImagePx?: Point2DPx | null;
+    manualAdjustmentDeltaPx?: { dx: number; dy: number; distance: number } | null;
+    manualAdjustmentDeltaMm?: { dxMm: number; dyMm: number; distanceMm: number } | null;
   }>;
   coordinateConvention: {
     physicalSpace: 'board-mm-origin-tl-outer-quiet-zone';

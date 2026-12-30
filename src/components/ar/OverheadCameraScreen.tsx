@@ -19,11 +19,13 @@ import {
   ArrowLeft,
   Camera,
   CameraOff,
+  Check,
   CheckCircle2,
   AlertTriangle,
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   Scan,
   ShieldAlert,
   X,
@@ -38,10 +40,12 @@ import {
   BoardDetectionStatus,
   CameraService,
   CameraServiceState,
+  DEFAULT_CROSSHAIR_GRAB_RADIUS_CSS_PX,
   DEFAULT_DETECTION_LOOP_CONFIG,
   DiagnosticCameraMetadataInput,
   DrawingSurfaceGeometry,
   LiveMappingGeometrySnapshot,
+  ManualAlignmentState,
   MarkerCornerId,
   PaperSurfaceSource,
   Point2DPx,
@@ -56,7 +60,10 @@ import {
   computeRectDelta,
   computeRenderedCanvasCssPoint,
   computeVideoDisplayRect,
+  confirmManualAlignment,
   createAlignmentValidationSession,
+  handleCrosshairPointerDown,
+  handleCrosshairPointerMove,
   mapClientPointToImagePx,
   mapImagePointToDisplay,
   recordLatestMappingDiagnostic,
@@ -66,6 +73,7 @@ import {
   syncValidationSessionWithTracking,
   transformPoint,
 } from '../../ar';
+import { APP_VERSION } from '../../version';
 import AlignmentStatusSection from './AlignmentStatusSection';
 import AlignmentValidationPanel from './AlignmentValidationPanel';
 import DiagnosticsPanel from './DiagnosticsPanel';
@@ -328,7 +336,8 @@ function drawValidationTargetOverlay(
     frameWidth: number;
     frameHeight: number;
     renderedAt: string;
-  }
+  },
+  manualAlignment: ManualAlignmentState | null = null
 ): void {
   if (!session || session.status === 'idle' || session.status === 'invalidated-board-moved') {
     return;
@@ -398,11 +407,98 @@ function drawValidationTargetOverlay(
       ctx.stroke();
     }
 
-    // Active target highlight halo
+    // Active target highlight halo & optional manually dragged crosshair
+    const activeDraft =
+      isActive && manualAlignment && manualAlignment.targetId === t.id
+        ? manualAlignment
+        : null;
+
+    if (activeDraft) {
+      const adj = mapPt(activeDraft.adjustedImagePx.x, activeDraft.adjustedImagePx.y);
+
+      // Keep a subtle reference marker at the ORIGINAL automatically calculated position
+      ctx.strokeStyle = 'rgba(232, 121, 249, 0.5)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Connector line from original calculated position -> manually adjusted position
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(adj.x, adj.y);
+      ctx.strokeStyle = 'rgba(244, 114, 182, 0.85)';
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Expanded grab halo at the adjusted position (clear active feedback while dragging)
+      const isDraggingNow = activeDraft.isDragging;
+      ctx.beginPath();
+      ctx.arc(adj.x, adj.y, isDraggingNow ? 24 : 20, 0, Math.PI * 2);
+      ctx.fillStyle = isDraggingNow
+        ? 'rgba(244, 114, 182, 0.2)'
+        : 'rgba(232, 121, 249, 0.08)';
+      ctx.fill();
+      ctx.strokeStyle = isDraggingNow ? '#f9a8d4' : 'rgba(244, 114, 182, 0.85)';
+      ctx.lineWidth = isDraggingNow ? 2.4 : 1.8;
+      if (!isDraggingNow) ctx.setLineDash([4, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Split crosshair arms around adjusted position (precise centre sight window)
+      const adjColor = isDraggingNow ? '#f9a8d4' : '#f472b6';
+      const adjArm = isDraggingNow ? 16 : 14;
+      const adjGap = 4.5;
+      ctx.strokeStyle = adjColor;
+      ctx.lineWidth = isDraggingNow ? 2.4 : 2.1;
+      ctx.beginPath();
+      ctx.moveTo(adj.x - adjArm, adj.y);
+      ctx.lineTo(adj.x - adjGap, adj.y);
+      ctx.moveTo(adj.x + adjGap, adj.y);
+      ctx.lineTo(adj.x + adjArm, adj.y);
+      ctx.moveTo(adj.x, adj.y - adjArm);
+      ctx.lineTo(adj.x, adj.y - adjGap);
+      ctx.moveTo(adj.x, adj.y + adjGap);
+      ctx.lineTo(adj.x, adj.y + adjArm);
+      ctx.stroke();
+
+      // Pinpoint centre dot for exact sub-pixel visual alignment
+      ctx.beginPath();
+      ctx.arc(adj.x, adj.y, 1.8, 0, Math.PI * 2);
+      ctx.fillStyle = '#fdf2f8';
+      ctx.fill();
+      ctx.strokeStyle = adjColor;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      // Compact badge indicating drag / pending confirmation state
+      const draftLabel = isDraggingNow ? `${t.id} · Dragging` : `${t.id} · Adjust`;
+      const draftTextW = ctx.measureText(draftLabel).width;
+      const dbw = draftTextW + 6;
+      const dbh = 13;
+      const dbx = adj.x + 10;
+      const dby = adj.y - adjArm - 6;
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.92)';
+      ctx.strokeStyle = adjColor;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(dbx, dby, dbw, dbh, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = adjColor;
+      ctx.textAlign = 'left';
+      ctx.fillText(draftLabel, dbx + 3, dby + dbh / 2 + 0.3);
+      continue;
+    }
+
     if (isActive) {
       ctx.beginPath();
-      ctx.arc(p.x, p.y, 17, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(232, 121, 249, 0.65)';
+      ctx.arc(p.x, p.y, 20, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(232, 121, 249, 0.06)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(232, 121, 249, 0.72)';
       ctx.lineWidth = 2;
       ctx.setLineDash([4, 3]);
       ctx.stroke();
@@ -466,7 +562,8 @@ function drawDetectionOverlay(
   alignment: BoardAlignmentDiagnostics | null,
   showPaperOverlay: boolean,
   validationSession: AlignmentValidationSession | null = null,
-  renderedCrosshairsOut: Partial<Record<ValidationTargetId, RenderedCrosshairSnapshot>> | null = null
+  renderedCrosshairsOut: Partial<Record<ValidationTargetId, RenderedCrosshairSnapshot>> | null = null,
+  manualAlignment: ManualAlignmentState | null = null
 ): void {
   const rect = canvas.getBoundingClientRect();
   const cssW = Math.max(1, Math.round(rect.width));
@@ -525,7 +622,8 @@ function drawDetectionOverlay(
             frameHeight: result.frameHeight,
             renderedAt: new Date().toISOString(),
           }
-        : undefined
+        : undefined,
+      manualAlignment
     );
   }
 
@@ -706,6 +804,8 @@ export default function OverheadCameraScreen({
   const latestAlignmentRef = useRef<BoardAlignmentDiagnostics | null>(null);
   const validationSessionRef = useRef<AlignmentValidationSession | null>(null);
   const renderedCrosshairsRef = useRef<Partial<Record<ValidationTargetId, RenderedCrosshairSnapshot>>>({});
+  const manualAlignmentRef = useRef<ManualAlignmentState | null>(null);
+  const manualGrabOffsetCssRef = useRef<Point2DPx>({ x: 0, y: 0 });
   const alignmentCacheRef = useRef<{
     sig: string;
     alignment: BoardAlignmentDiagnostics;
@@ -732,6 +832,8 @@ export default function OverheadCameraScreen({
   const [uiAlignment, setUiAlignment] = useState<BoardAlignmentDiagnostics | null>(null);
   const [validationSession, setValidationSession] =
     useState<AlignmentValidationSession | null>(null);
+  const [manualAlignment, setManualAlignment] =
+    useState<ManualAlignmentState | null>(null);
   const [validationTapFeedback, setValidationTapFeedback] = useState<{
     type: 'error' | 'info';
     text: string;
@@ -811,6 +913,9 @@ export default function OverheadCameraScreen({
             });
             if (nextValidation.status === 'invalidated-board-moved') {
               explicitRetakeTargetRef.current = null;
+              manualAlignmentRef.current = null;
+              manualGrabOffsetCssRef.current = { x: 0, y: 0 };
+              setManualAlignment(null);
             }
             validationSessionRef.current = nextValidation;
             if (
@@ -834,7 +939,8 @@ export default function OverheadCameraScreen({
               alignment,
               showPaperOverlayRef.current,
               validationSessionRef.current,
-              renderedCrosshairsRef.current
+              renderedCrosshairsRef.current,
+              manualAlignmentRef.current
             );
           }
 
@@ -925,6 +1031,9 @@ export default function OverheadCameraScreen({
     alignmentCacheRef.current = null;
     latestAlignmentRef.current = null;
     validationSessionRef.current = null;
+    manualAlignmentRef.current = null;
+    manualGrabOffsetCssRef.current = { x: 0, y: 0 };
+    setManualAlignment(null);
     setValidationSession(null);
     setValidationTapFeedback(null);
     setUiAlignment(null);
@@ -942,10 +1051,11 @@ export default function OverheadCameraScreen({
         latestAlignmentRef.current,
         showPaperOverlay,
         validationSessionRef.current,
-        renderedCrosshairsRef.current
+        renderedCrosshairsRef.current,
+        manualAlignmentRef.current
       );
     }
-  }, [showPaperOverlay, validationSession]);
+  }, [showPaperOverlay, validationSession, manualAlignment]);
 
   useEffect(() => {
     const controller = controllerRef.current;
@@ -958,6 +1068,9 @@ export default function OverheadCameraScreen({
     latestAlignmentRef.current = null;
     alignmentCacheRef.current = null;
     validationSessionRef.current = null;
+    manualAlignmentRef.current = null;
+    manualGrabOffsetCssRef.current = { x: 0, y: 0 };
+    setManualAlignment(null);
     setValidationSession(null);
     setValidationTapFeedback(null);
     setUiResult(null);
@@ -992,7 +1105,8 @@ export default function OverheadCameraScreen({
           latestAlignmentRef.current,
           showPaperOverlayRef.current,
           validationSessionRef.current,
-          renderedCrosshairsRef.current
+          renderedCrosshairsRef.current,
+          manualAlignmentRef.current
         );
       }
     };
@@ -1049,6 +1163,12 @@ export default function OverheadCameraScreen({
     }
   };
 
+  const clearManualAlignment = useCallback(() => {
+    manualAlignmentRef.current = null;
+    manualGrabOffsetCssRef.current = { x: 0, y: 0 };
+    setManualAlignment(null);
+  }, []);
+
   const handleStartValidation = useCallback(() => {
     const latestAlignment = latestAlignmentRef.current;
     const latestResult = latestResultRef.current;
@@ -1072,16 +1192,18 @@ export default function OverheadCameraScreen({
       alignment: latestAlignment,
       markerCentersPx: extractMarkerCenters(latestResult),
     });
+    clearManualAlignment();
     validationSessionRef.current = synced;
     setValidationSession(synced);
     setValidationTapFeedback(null);
-  }, [board.boardId, projectId, calibrationId, activeSurface, paperSurfaceSource, cameraState.resolution]);
+  }, [board.boardId, projectId, calibrationId, activeSurface, paperSurfaceSource, cameraState.resolution, clearManualAlignment]);
 
   const handleCancelValidation = useCallback(() => {
+    clearManualAlignment();
     validationSessionRef.current = null;
     setValidationSession(null);
     setValidationTapFeedback(null);
-  }, []);
+  }, [clearManualAlignment]);
 
   const handleResetValidation = useCallback(() => {
     handleStartValidation();
@@ -1093,17 +1215,18 @@ export default function OverheadCameraScreen({
     (targetId: ValidationTargetId, allowRetake: boolean) => {
       const current = validationSessionRef.current;
       if (!current) return;
+      clearManualAlignment();
       explicitRetakeTargetRef.current = allowRetake ? targetId : null;
       const updated = selectValidationTarget(current, targetId, false);
       validationSessionRef.current = updated;
       setValidationSession(updated);
       setValidationTapFeedback(
         allowRetake
-          ? { type: 'info', text: `Retake ready — tap the actual printed centre of ${targetId}.` }
+          ? { type: 'info', text: `Retake ready — tap or drag the pink crosshair onto ${targetId}.` }
           : null
       );
     },
-    []
+    [clearManualAlignment]
   );
 
   const getLiveMappingGeometry = useCallback((): LiveMappingGeometrySnapshot => {
@@ -1171,7 +1294,7 @@ export default function OverheadCameraScreen({
     };
   }, []);
 
-  const handleOverlayPointerUp = useCallback(
+  const handleOverlayPointerDown = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>) => {
       const session = validationSessionRef.current;
       if (!session || session.status !== 'active' || !session.activeTargetId) return;
@@ -1181,6 +1304,316 @@ export default function OverheadCameraScreen({
       const video = videoRef.current;
       const latestAlignment = latestAlignmentRef.current;
       const latestResult = latestResultRef.current;
+      if (!canvas || !latestAlignment?.valid || !latestAlignment.boardToImage) return;
+
+      const activeTarget = session.targets.find((t) => t.id === session.activeTargetId);
+      if (!activeTarget) return;
+
+      const predictedImg = transformPoint(latestAlignment.boardToImage, {
+        x: activeTarget.boardMm.xMm,
+        y: activeTarget.boardMm.yMm,
+      });
+      if (!predictedImg) return;
+
+      const frameW = latestAlignment.frameWidth || latestResult?.frameWidth || 0;
+      const frameH = latestAlignment.frameHeight || latestResult?.frameHeight || 0;
+      if (frameW <= 0 || frameH <= 0) return;
+
+      const rect = canvas.getBoundingClientRect();
+      const grabResult = handleCrosshairPointerDown({
+        pointerId: e.pointerId,
+        pointerType: e.pointerType || 'mouse',
+        clientX: e.clientX,
+        clientY: e.clientY,
+        containerRect: rect,
+        imageW: frameW,
+        imageH: frameH,
+        targetId: activeTarget.id,
+        predictedImagePx: predictedImg,
+        existingManualState: manualAlignmentRef.current,
+        grabRadiusCssPx: DEFAULT_CROSSHAIR_GRAB_RADIUS_CSS_PX,
+        fitMode: 'contain',
+        setPointerCapture: (id) => canvas.setPointerCapture?.(id),
+      });
+
+      if (!grabResult.grabbed) return;
+
+      e.preventDefault();
+      manualGrabOffsetCssRef.current = grabResult.grabOffsetCssPx;
+      manualAlignmentRef.current = grabResult.state;
+      setManualAlignment(grabResult.state);
+      setValidationTapFeedback(null);
+
+      if (video && latestResult) {
+        drawDetectionOverlay(
+          canvas,
+          video,
+          latestResult,
+          latestAlignment,
+          showPaperOverlayRef.current,
+          session,
+          renderedCrosshairsRef.current,
+          grabResult.state
+        );
+      }
+    },
+    []
+  );
+
+  const handleOverlayPointerMove = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      const currentDraft = manualAlignmentRef.current;
+      if (!currentDraft || !currentDraft.isDragging || currentDraft.pointerId !== e.pointerId) {
+        return;
+      }
+
+      const canvas = overlayCanvasRef.current;
+      const video = videoRef.current;
+      const latestAlignment = latestAlignmentRef.current;
+      const latestResult = latestResultRef.current;
+      if (!canvas) return;
+
+      const frameW = latestAlignment?.frameWidth || latestResult?.frameWidth || 0;
+      const frameH = latestAlignment?.frameHeight || latestResult?.frameHeight || 0;
+      if (frameW <= 0 || frameH <= 0) return;
+
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const nextDraft = handleCrosshairPointerMove({
+        state: currentDraft,
+        pointerId: e.pointerId,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        grabOffsetCssPx: manualGrabOffsetCssRef.current,
+        containerRect: rect,
+        imageW: frameW,
+        imageH: frameH,
+        fitMode: 'contain',
+        isDragging: true,
+      });
+      if (!nextDraft) return;
+
+      manualAlignmentRef.current = nextDraft;
+      if (video && latestResult) {
+        drawDetectionOverlay(
+          canvas,
+          video,
+          latestResult,
+          latestAlignment,
+          showPaperOverlayRef.current,
+          validationSessionRef.current,
+          renderedCrosshairsRef.current,
+          nextDraft
+        );
+      }
+    },
+    []
+  );
+
+  const handleOverlayPointerCancel = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      const currentDraft = manualAlignmentRef.current;
+      if (!currentDraft || !currentDraft.isDragging || currentDraft.pointerId !== e.pointerId) {
+        return;
+      }
+      const canvas = overlayCanvasRef.current;
+      if (canvas) {
+        try {
+          canvas.releasePointerCapture?.(e.pointerId);
+        } catch {
+          // Safe no-op if capture already ended.
+        }
+      }
+      const released: ManualAlignmentState = {
+        ...currentDraft,
+        isDragging: false,
+        pointerId: null,
+        updatedAt: new Date().toISOString(),
+      };
+      manualAlignmentRef.current = released;
+      setManualAlignment(released);
+    },
+    []
+  );
+
+  const handleConfirmManualAlignment = useCallback(() => {
+    const session = validationSessionRef.current;
+    const draft = manualAlignmentRef.current;
+    const latestAlignment = latestAlignmentRef.current;
+    const latestResult = latestResultRef.current;
+    const canvas = overlayCanvasRef.current;
+    const video = videoRef.current;
+    if (!session || session.status !== 'active' || !draft || draft.targetId !== session.activeTargetId) {
+      return;
+    }
+
+    const frameW = latestAlignment?.frameWidth || latestResult?.frameWidth || 0;
+    const frameH = latestAlignment?.frameHeight || latestResult?.frameHeight || 0;
+
+    let mappingDiagnostic: ReturnType<typeof buildCoordinateMappingDiagnostic> | null = null;
+    if (canvas && frameW > 0 && frameH > 0) {
+      const rect = canvas.getBoundingClientRect();
+      const videoRect = video ? snapshotClientRect(video.getBoundingClientRect()) : null;
+      const rawDpr =
+        typeof window !== 'undefined' ? window.devicePixelRatio || 1 : null;
+      const overlayDrawDpr = rawDpr !== null ? Math.min(rawDpr, 2) : null;
+      const overlayDrawCssSize = {
+        width: Math.max(1, Math.round(rect.width)),
+        height: Math.max(1, Math.round(rect.height)),
+      };
+      const videoNativeSize = video
+        ? { width: video.videoWidth, height: video.videoHeight }
+        : null;
+      const videoComputedObjectFit =
+        video && typeof window !== 'undefined'
+          ? window.getComputedStyle(video).objectFit || null
+          : null;
+      const displayRect = computeVideoDisplayRect(rect.width, rect.height, frameW, frameH, 'contain');
+      const localCss = mapImagePointToDisplay(draft.adjustedImagePx, displayRect);
+      const clientX = rect.left + localCss.x;
+      const clientY = rect.top + localCss.y;
+      const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+      mappingDiagnostic = buildCoordinateMappingDiagnostic({
+        clientX,
+        clientY,
+        canvasRect: {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+        },
+        videoRect,
+        videoNativeSize,
+        mappingFrameSize: { width: frameW, height: frameH },
+        overlayDrawCssSize,
+        canvasBackingSize: { width: canvas.width, height: canvas.height },
+        devicePixelRatio: rawDpr,
+        overlayDrawDpr,
+        fitMode: 'contain',
+        videoComputedObjectFit,
+        pointerEvent: {
+          pointerType: draft.pointerType,
+          clientX,
+          clientY,
+          pageX: null,
+          pageY: null,
+          screenX: null,
+          screenY: null,
+          offsetX: localCss.x,
+          offsetY: localCss.y,
+        },
+        visualViewport: vv
+          ? {
+              width: vv.width,
+              height: vv.height,
+              offsetLeft: vv.offsetLeft,
+              offsetTop: vv.offsetTop,
+              pageLeft: vv.pageLeft,
+              pageTop: vv.pageTop,
+              scale: vv.scale,
+            }
+          : null,
+        renderedCrosshair: renderedCrosshairsRef.current[draft.targetId] ?? null,
+        mappedResult: {
+          ok: true,
+          imagePx: { ...draft.adjustedImagePx },
+          displayCssPx: localCss,
+        },
+      });
+    }
+
+    const allowRetake = explicitRetakeTargetRef.current === draft.targetId;
+    const result = confirmManualAlignment(session, draft, latestAlignment, {
+      allowRetake,
+      markerCentersPx: extractMarkerCenters(latestResult),
+      mappingDiagnostic,
+    });
+
+    if (result.ok) {
+      explicitRetakeTargetRef.current = null;
+      clearManualAlignment();
+      setValidationTapFeedback(null);
+    } else if (result.session.status === 'invalidated-board-moved') {
+      clearManualAlignment();
+      setValidationTapFeedback({ type: 'error', text: result.message });
+    } else {
+      setValidationTapFeedback({ type: 'error', text: result.message });
+    }
+
+    validationSessionRef.current = result.session;
+    setValidationSession(result.session);
+
+    if (canvas && video && latestResult) {
+      drawDetectionOverlay(
+        canvas,
+        video,
+        latestResult,
+        latestAlignment,
+        showPaperOverlayRef.current,
+        result.session,
+        renderedCrosshairsRef.current,
+        manualAlignmentRef.current
+      );
+    }
+  }, [clearManualAlignment]);
+
+  const handleOverlayPointerUp = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      const session = validationSessionRef.current;
+      const canvas = overlayCanvasRef.current;
+      const video = videoRef.current;
+      const latestAlignment = latestAlignmentRef.current;
+      const latestResult = latestResultRef.current;
+
+      // Finish an active manual crosshair drag and retain position awaiting Confirm Alignment
+      const currentDraft = manualAlignmentRef.current;
+      if (currentDraft && currentDraft.isDragging && currentDraft.pointerId === e.pointerId) {
+        e.preventDefault();
+        const frameW = latestAlignment?.frameWidth || latestResult?.frameWidth || 0;
+        const frameH = latestAlignment?.frameHeight || latestResult?.frameHeight || 0;
+        const nextDraft =
+          canvas && frameW > 0 && frameH > 0
+            ? handleCrosshairPointerMove({
+                state: currentDraft,
+                pointerId: e.pointerId,
+                clientX: e.clientX,
+                clientY: e.clientY,
+                grabOffsetCssPx: manualGrabOffsetCssRef.current,
+                containerRect: canvas.getBoundingClientRect(),
+                imageW: frameW,
+                imageH: frameH,
+                fitMode: 'contain',
+                isDragging: false,
+                releasePointerCapture: (id) => canvas.releasePointerCapture?.(id),
+              })
+            : {
+                ...currentDraft,
+                isDragging: false,
+                pointerId: null,
+                updatedAt: new Date().toISOString(),
+              };
+
+        if (nextDraft) {
+          manualAlignmentRef.current = nextDraft;
+          setManualAlignment(nextDraft);
+          if (canvas && video && latestResult) {
+            drawDetectionOverlay(
+              canvas,
+              video,
+              latestResult,
+              latestAlignment,
+              showPaperOverlayRef.current,
+              session,
+              renderedCrosshairsRef.current,
+              nextDraft
+            );
+          }
+        }
+        return;
+      }
+
+      if (!session || session.status !== 'active' || !session.activeTargetId) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
       if (!canvas) return;
 
       const frameW = latestAlignment?.frameWidth || latestResult?.frameWidth || 0;
@@ -1291,6 +1724,7 @@ export default function OverheadCameraScreen({
 
       if (tapResult.ok) {
         explicitRetakeTargetRef.current = null;
+        clearManualAlignment();
       }
 
       validationSessionRef.current = tapResult.session;
@@ -1316,11 +1750,12 @@ export default function OverheadCameraScreen({
           latestAlignment,
           showPaperOverlayRef.current,
           tapResult.session,
-          renderedCrosshairsRef.current
+          renderedCrosshairsRef.current,
+          manualAlignmentRef.current
         );
       }
     },
-    []
+    [clearManualAlignment]
   );
 
   const handleSafeBack = () => {
@@ -1425,6 +1860,9 @@ export default function OverheadCameraScreen({
             >
               <Camera className="w-4 h-4 text-amber-500 shrink-0" />
               <span className="truncate">Overhead Camera Check</span>
+              <span className="text-[10px] font-mono font-normal text-slate-400 tabular-nums shrink-0" title="App version">
+                v{APP_VERSION}
+              </span>
             </h2>
             <p className="text-[11px] text-slate-400 truncate">
               {board.name}
@@ -1466,25 +1904,76 @@ export default function OverheadCameraScreen({
           />
           <canvas
             ref={overlayCanvasRef}
+            onPointerDown={handleOverlayPointerDown}
+            onPointerMove={handleOverlayPointerMove}
             onPointerUp={handleOverlayPointerUp}
+            onPointerCancel={handleOverlayPointerCancel}
             className={`absolute inset-0 w-full h-full ${
               validationSession?.status === 'active' &&
               validationSession.activeTargetId &&
               cameraState.status === 'active'
-                ? 'pointer-events-auto cursor-crosshair touch-none'
+                ? manualAlignment?.isDragging
+                  ? 'pointer-events-auto cursor-grabbing touch-none'
+                  : 'pointer-events-auto cursor-crosshair touch-none'
                 : 'pointer-events-none'
             }`}
           />
 
-          {/* Active Validation Tap Prompt Banner */}
+          {/* Active Validation Tap / Drag Prompt Banner */}
           {cameraState.status === 'active' &&
             validationSession?.status === 'active' &&
             validationSession.activeTargetId && (
               <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-lg bg-slate-950/90 border border-fuchsia-500/70 text-[11px] font-semibold text-fuchsia-100 pointer-events-none shadow-lg whitespace-nowrap">
-                Tap printed target centre:{' '}
-                <span className="font-mono text-fuchsia-300">
-                  {validationSession.activeTargetId}
+                {manualAlignment?.isDragging ? (
+                  <>
+                    Dragging crosshair:{' '}
+                    <span className="font-mono text-pink-300">
+                      {validationSession.activeTargetId}
+                    </span>{' '}
+                    — release to confirm
+                  </>
+                ) : (
+                  <>
+                    Tap target or drag pink crosshair:{' '}
+                    <span className="font-mono text-fuchsia-300">
+                      {validationSession.activeTargetId}
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
+
+          {/* Manual Alignment Confirmation Bar */}
+          {cameraState.status === 'active' &&
+            validationSession?.status === 'active' &&
+            manualAlignment &&
+            manualAlignment.targetId === validationSession.activeTargetId &&
+            !manualAlignment.isDragging && (
+              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-2 rounded-lg bg-slate-950/95 border border-pink-500/75 shadow-xl whitespace-nowrap z-10">
+                <span className="text-[11px] font-mono text-pink-200 tabular-nums">
+                  {manualAlignment.targetId} Δ (
+                  {manualAlignment.deltaImagePx.dx >= 0 ? '+' : ''}
+                  {manualAlignment.deltaImagePx.dx.toFixed(1)},{' '}
+                  {manualAlignment.deltaImagePx.dy >= 0 ? '+' : ''}
+                  {manualAlignment.deltaImagePx.dy.toFixed(1)}) px
                 </span>
+                <button
+                  type="button"
+                  onClick={clearManualAlignment}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 cursor-pointer"
+                  title="Reset crosshair to automatically calculated position"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Reset</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmManualAlignment}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-pink-600 hover:bg-pink-500 text-[11px] font-bold text-white cursor-pointer"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Confirm Alignment</span>
+                </button>
               </div>
             )}
 

@@ -7,6 +7,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Layers, Palette as PaletteIcon, HelpCircle, Sliders, Image as ImageIcon, Sparkles, LogIn, LogOut, Cloud, CloudOff, User as UserIcon, FolderOpen, Save, Camera, Scan } from 'lucide-react';
 import Upload from '../components/Upload';
 import Toolbar, { StudioMode, ExportResolution } from '../components/Toolbar';
+import { APP_VERSION } from '../version';
 import LayerViewer from '../components/LayerViewer';
 import MobileStudioEditor from '../components/MobileStudioEditor';
 import Palette from '../components/Palette';
@@ -1402,8 +1403,11 @@ export default function Home() {
         <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5">
             <Layers className="w-5 h-5 text-amber-500" />
-            <div>
-              <h1 className="text-xs sm:text-sm font-black tracking-tight text-slate-100 uppercase">Paint Breakdown</h1>
+            <div className="flex items-baseline gap-2 min-w-0">
+              <h1 className="text-xs sm:text-sm font-black tracking-tight text-slate-100 uppercase whitespace-nowrap">Paint Breakdown</h1>
+              <span className="text-[10px] font-mono text-slate-400 tabular-nums shrink-0" title="App version">
+                v{APP_VERSION}
+              </span>
             </div>
           </div>
           

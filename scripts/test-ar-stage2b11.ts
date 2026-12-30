@@ -27,6 +27,7 @@
  */
 
 import assert from 'node:assert/strict';
+import zlib from 'node:zlib';
 import {
   AlignmentValidationSession,
   BoardAlignmentDiagnostics,
@@ -1029,6 +1030,139 @@ test('20. Invalidates all measurements if board moves during an explicit retake 
   assert.equal(retakeFail.session.invalidatedMeasurementCount, 1);
 });
 
+test('21. Decoded A4 calibration sheet PDF stream places all 9 targets, hairlines, brackets, and ruler at exact physical mm', () => {
+  const a4Surface: DrawingSurfaceGeometry = {
+    name: 'A4 Portrait',
+    presetId: 'A4',
+    orientation: 'portrait',
+    widthMm: 210,
+    heightMm: 297,
+    positionMm: { xMm: 46, yMm: 46 },
+  };
+  const pdf = generateCalibrationSheetPdfDocument(a4Surface, {
+    boardId: 'BRD-REG-A4',
+    projectName: 'Regression Test',
+    createdAt: '2026-01-01T00:00:00.000Z',
+  });
+
+  const latin1 = Buffer.from(pdf.doc.output('arraybuffer')).toString('latin1');
+  const pageObj = /3\s+0\s+obj\b([\s\S]*?)endobj/.exec(latin1)?.[1] ?? '';
+  const mbMatch = /\/MediaBox\s*\[\s*([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s*\]/.exec(pageObj);
+  assert.ok(mbMatch, 'Page 1 must declare an explicit MediaBox');
+
+  const PT_PER_MM = 72 / 25.4;
+  const toMm = (pt: number) => pt / PT_PER_MM;
+  const pageHpt = a4Surface.heightMm * PT_PER_MM;
+
+  assertClose(toMm(Number(mbMatch[1])), 0, 1e-4, 'MediaBox x0');
+  assertClose(toMm(Number(mbMatch[2])), 0, 1e-4, 'MediaBox y0');
+  assertClose(toMm(Number(mbMatch[3])), 210, 0.01, 'MediaBox width mm');
+  assertClose(toMm(Number(mbMatch[4])), 297, 0.01, 'MediaBox height mm');
+  assert.equal(/\/CropBox|\/TrimBox|\/BleedBox|\/ArtBox|\/Rotate\b/.test(latin1), false);
+
+  const streamObj = /4\s+0\s+obj\b([\s\S]*?)endobj/.exec(latin1)?.[1] ?? '';
+  const streamStart = streamObj.indexOf('stream\n');
+  assert.ok(streamStart !== -1, 'Page content stream must exist');
+  const streamBody = streamObj.slice(streamStart + 7);
+  const streamEnd = streamBody.lastIndexOf('\nendstream');
+  const rawStream = Buffer.from(
+    streamBody.slice(0, streamEnd === -1 ? streamBody.lastIndexOf('endstream') : streamEnd),
+    'latin1'
+  );
+  const stream = zlib.inflateSync(rawStream).toString('latin1');
+  assert.equal(/\scm\b/.test(stream), false, 'Content stream must not apply cm translation/scaling');
+
+  // Verify symmetric inner trim guide rectangle (0.3 mm inset on all sides)
+  const rectMatch = /(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+re\b/.exec(stream);
+  assert.ok(rectMatch, 'Trim guide rectangle must be present');
+  assertClose(toMm(Number(rectMatch[1])), 0.3, 0.01, 'trim rect left mm');
+  assertClose(toMm(pageHpt - Number(rectMatch[2])), 0.3, 0.01, 'trim rect top mm');
+  assertClose(toMm(Number(rectMatch[3])), 209.4, 0.01, 'trim rect width mm');
+  assertClose(toMm(-Number(rectMatch[4])), 296.4, 0.01, 'trim rect height mm');
+
+  // Verify all 9 target circles (backing r=7.6mm, ring r=3.2mm, pinpoint dot r=0.45mm)
+  const circleRe =
+    /(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+m\s*(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+c\s*(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+c\s*(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+c\s*(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+c\s*([fS])/g;
+  const circles: Array<{ op: string; cxMm: number; cyTopMm: number; rMm: number }> = [];
+  let cm: RegExpExecArray | null;
+  while ((cm = circleRe.exec(stream)) !== null) {
+    const xR = Number(cm[1]);
+    const yB = Number(cm[8]);
+    const xL = Number(cm[13]);
+    const yT = Number(cm[20]);
+    circles.push({
+      op: cm[27],
+      cxMm: toMm((xR + xL) / 2),
+      cyTopMm: toMm(pageHpt - (yT + yB) / 2),
+      rMm: toMm((xR - xL) / 2),
+    });
+  }
+  const expectedCentres: Array<[string, number, number]> = [
+    ['TL', 21.0, 29.7],
+    ['TC', 105.0, 29.7],
+    ['TR', 189.0, 29.7],
+    ['ML', 21.0, 148.5],
+    ['C', 105.0, 148.5],
+    ['MR', 189.0, 148.5],
+    ['BL', 21.0, 267.3],
+    ['BC', 105.0, 267.3],
+    ['BR', 189.0, 267.3],
+  ];
+
+  const dots = circles.filter((c) => c.rMm < 1);
+  const rings = circles.filter((c) => c.rMm >= 1 && c.rMm < 5);
+  const backings = circles.filter((c) => c.rMm >= 5);
+  assert.equal(dots.length, 9);
+  assert.equal(rings.length, 9);
+  assert.equal(backings.length, 9);
+
+  for (let i = 0; i < expectedCentres.length; i++) {
+    const [id, ex, ey] = expectedCentres[i];
+    assertClose(dots[i].cxMm, ex, 0.01, `${id} dot X`);
+    assertClose(dots[i].cyTopMm, ey, 0.01, `${id} dot Y`);
+    assertClose(dots[i].rMm, 0.45, 0.01, `${id} dot radius`);
+    assertClose(rings[i].cxMm, ex, 0.01, `${id} ring X`);
+    assertClose(rings[i].cyTopMm, ey, 0.01, `${id} ring Y`);
+    assertClose(backings[i].cxMm, ex, 0.01, `${id} backing X`);
+    assertClose(backings[i].cyTopMm, ey, 0.01, `${id} backing Y`);
+  }
+
+  // Verify corner brackets, 3x3 dashed hairlines, 36 crosshair arms, and 100mm ruler centering
+  const lineRe = /(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+m\s*(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+l\s*S/g;
+  const lines: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+  let lm: RegExpExecArray | null;
+  while ((lm = lineRe.exec(stream)) !== null) {
+    lines.push({
+      x1: toMm(Number(lm[1])),
+      y1: toMm(pageHpt - Number(lm[2])),
+      x2: toMm(Number(lm[3])),
+      y2: toMm(pageHpt - Number(lm[4])),
+    });
+  }
+  assert.equal(lines.length, 72); // 8 bracket + 6 grid + 36 crosshair + 1 ruler base + 21 ruler ticks
+
+  for (let i = 0; i < expectedCentres.length; i++) {
+    const [id, cx, cy] = expectedCentres[i];
+    const [lArm, rArm, tArm, bArm] = lines.slice(14 + i * 4, 14 + i * 4 + 4);
+    assertClose(lArm.x1, cx - 7, 0.01, `${id} left arm outer X`);
+    assertClose(lArm.x2, cx - 1.3, 0.01, `${id} left arm inner X`);
+    assertClose(rArm.x1, cx + 1.3, 0.01, `${id} right arm inner X`);
+    assertClose(rArm.x2, cx + 7, 0.01, `${id} right arm outer X`);
+    assertClose(tArm.y1, cy - 7, 0.01, `${id} top arm outer Y`);
+    assertClose(tArm.y2, cy - 1.3, 0.01, `${id} top arm inner Y`);
+    assertClose(bArm.y1, cy + 1.3, 0.01, `${id} bottom arm inner Y`);
+    assertClose(bArm.y2, cy + 7, 0.01, `${id} bottom arm outer Y`);
+  }
+
+  const rulerBase = lines[50];
+  assertClose(rulerBase.x1, 55, 0.01, 'ruler left edge mm');
+  assertClose(rulerBase.x2, 155, 0.01, 'ruler right edge mm');
+  assertClose(rulerBase.x2 - rulerBase.x1, 100, 0.01, 'ruler length mm');
+  assertClose(210 - rulerBase.x2, 55, 0.01, 'ruler right margin mm');
+  const rulerMidTick = lines[61]; // tick 50 mm
+  assertClose(rulerMidTick.x1, 105, 0.01, 'ruler 50mm tick X');
+});
+
 console.log(`\nTotal Stage 2B.1.1 passed: ${passed}`);
-console.log('Note: Automated tests use synthetic geometry and exact PDF metadata inspection.');
+console.log('Note: Automated tests use synthetic geometry and decoded PDF content-stream inspection.');
 console.log('They do NOT substitute for physical printed-sheet overhead camera validation.');

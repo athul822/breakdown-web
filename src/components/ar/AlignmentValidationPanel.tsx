@@ -214,7 +214,7 @@ export default function AlignmentValidationPanel({
                 Place the sheet flat inside your registration board&rsquo;s exact paper brackets so all four ArUco markers remain visible.
               </li>
               <li>
-                Tap <strong className="text-slate-100">Start Validation</strong>, then tap the <strong className="text-slate-100">actual printed centre</strong> of each of the 9 crosshair targets in the camera preview.
+                Tap <strong className="text-slate-100">Start Validation</strong>, then either tap the <strong className="text-slate-100">actual printed centre</strong> of each target or drag the pink crosshair onto the centre and tap <strong className="text-slate-100">Confirm Alignment</strong>.
               </li>
             </ol>
             {printerNote && (
@@ -518,7 +518,17 @@ export default function AlignmentValidationPanel({
                     const m = session.measurements[t.id];
                     return (
                       <tr key={t.id} className="border-b border-slate-900 last:border-b-0 text-slate-300">
-                        <td className="py-1.5 px-2 font-bold">{t.id}</td>
+                        <td className="py-1.5 px-2 font-bold">
+                          <span>{t.id}</span>
+                          {m?.manuallyAdjusted && (
+                            <span
+                              className="ml-1 text-[9px] text-pink-300"
+                              title="Manually adjusted via drag"
+                            >
+                              M
+                            </span>
+                          )}
+                        </td>
                         <td className="py-1.5 px-1.5">
                           {m ? (m.dxMm >= 0 ? `+${m.dxMm.toFixed(2)}` : m.dxMm.toFixed(2)) : '—'}
                         </td>

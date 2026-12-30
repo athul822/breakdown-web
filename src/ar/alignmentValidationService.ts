@@ -20,10 +20,12 @@ import {
   ClientRectSnapshot,
   CoordinateDeltaSummary,
   CoordinateMappingDiagnostic,
+  ManualAlignmentState,
   PointerEventSnapshot,
   RenderedCrosshairSnapshot,
   TargetPredictionDiagnostic,
   ValidationHomographySnapshot,
+  ValidationInputMethod,
   ValidationSessionOptions,
   ValidationTapResult,
   ValidationTargetDefinition,
@@ -61,6 +63,9 @@ export const DEFAULT_BOARD_MOVEMENT_THRESHOLD_PX = DEFAULT_EMERGENCY_MOVEMENT_TH
 
 /** Default maximum allowed board rotation shift (deg) before invalidating an active test. */
 export const DEFAULT_BOARD_ROTATION_THRESHOLD_DEG = 3.5;
+
+/** Default CSS-pixel grab radius around the active pink validation crosshair (mouse & touch friendly). */
+export const DEFAULT_CROSSHAIR_GRAB_RADIUS_CSS_PX = 32;
 
 const CORNER_ORDER: readonly MarkerCornerId[] = ['TL', 'TR', 'BR', 'BL'];
 
@@ -436,6 +441,291 @@ export function mapClientPointToImagePx(
 }
 
 /**
+ * Clamp a native camera-image coordinate strictly within `[0, imageW] × [0, imageH]`
+ * so a manually dragged crosshair never leaves the displayed camera image area.
+ */
+export function clampImagePointToFrame(
+  imagePx: Point2DPx,
+  imageW: number,
+  imageH: number
+): { point: Point2DPx; wasClamped: boolean } {
+  const clampedX = Math.max(0, Math.min(imageW, imagePx.x));
+  const clampedY = Math.max(0, Math.min(imageH, imagePx.y));
+  return {
+    point: { x: clampedX, y: clampedY },
+    wasClamped: clampedX !== imagePx.x || clampedY !== imagePx.y,
+  };
+}
+
+/**
+ * Map a pointer/touch client coordinate (`clientX`, `clientY`) into native
+ * camera-image pixels using the active `contain`/`cover` display rectangle,
+ * clamping to `[0, imageW] × [0, imageH]` so dragging smoothly tracks the
+ * pointer even if the user moves outside the video image bounds.
+ *
+ * Uses CSS pixel coordinates exclusively (never multiplies by devicePixelRatio).
+ */
+export function mapClientPointToClampedImagePx(
+  clientX: number,
+  clientY: number,
+  containerRect: { left: number; top: number; width: number; height: number },
+  imageW: number,
+  imageH: number,
+  fitMode: VideoFitMode = 'contain'
+):
+  | { ok: true; imagePx: Point2DPx; displayCssPx: Point2DPx; wasClamped: boolean }
+  | { ok: false; errorCode: 'NON_FINITE_TAP'; message: string } {
+  if (
+    !isFiniteNumber(clientX) ||
+    !isFiniteNumber(clientY) ||
+    !containerRect ||
+    !isFinitePositive(containerRect.width) ||
+    !isFinitePositive(containerRect.height) ||
+    !isFinitePositive(imageW) ||
+    !isFinitePositive(imageH)
+  ) {
+    return {
+      ok: false,
+      errorCode: 'NON_FINITE_TAP',
+      message: 'Pointer coordinates or video dimensions are invalid.',
+    };
+  }
+
+  const localCssX = clientX - containerRect.left;
+  const localCssY = clientY - containerRect.top;
+  const displayRect = computeVideoDisplayRect(
+    containerRect.width,
+    containerRect.height,
+    imageW,
+    imageH,
+    fitMode
+  );
+  const rawImagePx = mapDisplayPointToImage({ x: localCssX, y: localCssY }, displayRect);
+  if (!isFinitePoint(rawImagePx)) {
+    return {
+      ok: false,
+      errorCode: 'NON_FINITE_TAP',
+      message: 'Mapped camera coordinate is not finite.',
+    };
+  }
+
+  const { point: imagePx, wasClamped } = clampImagePointToFrame(rawImagePx, imageW, imageH);
+  const clampedDisplayCssPx = mapImagePointToDisplay(imagePx, displayRect);
+  return {
+    ok: true,
+    imagePx,
+    displayCssPx: clampedDisplayCssPx,
+    wasClamped,
+  };
+}
+
+/**
+ * Hit-test whether a pointer coordinate (in local canvas CSS px) falls inside
+ * the draggable grab radius around a crosshair centre (also in local canvas CSS px).
+ */
+export function isPointWithinCrosshairGrabRadius(
+  pointerCssPx: Point2DPx,
+  crosshairCssPx: Point2DPx,
+  grabRadiusCssPx: number = DEFAULT_CROSSHAIR_GRAB_RADIUS_CSS_PX
+): boolean {
+  if (
+    !isFinitePoint(pointerCssPx) ||
+    !isFinitePoint(crosshairCssPx) ||
+    !isFinitePositive(grabRadiusCssPx)
+  ) {
+    return false;
+  }
+  return (
+    Math.hypot(pointerCssPx.x - crosshairCssPx.x, pointerCssPx.y - crosshairCssPx.y) <=
+    grabRadiusCssPx
+  );
+}
+
+/**
+ * Initialize manual crosshair alignment state while preserving the original
+ * automatically calculated target position separately.
+ */
+export function createManualAlignmentState(
+  targetId: ValidationTargetId,
+  originalImagePx: Point2DPx,
+  options?: {
+    adjustedImagePx?: Point2DPx;
+    isDragging?: boolean;
+    pointerId?: number | null;
+    pointerType?: string | null;
+    updatedAt?: string;
+  }
+): ManualAlignmentState {
+  const adjusted = options?.adjustedImagePx ?? originalImagePx;
+  const dx = adjusted.x - originalImagePx.x;
+  const dy = adjusted.y - originalImagePx.y;
+  return {
+    targetId,
+    originalImagePx: { x: originalImagePx.x, y: originalImagePx.y },
+    adjustedImagePx: { x: adjusted.x, y: adjusted.y },
+    deltaImagePx: { dx, dy, distance: Math.hypot(dx, dy) },
+    isDragging: options?.isDragging ?? false,
+    pointerId: options?.pointerId ?? null,
+    pointerType: options?.pointerType ?? null,
+    updatedAt: options?.updatedAt ?? new Date().toISOString(),
+  };
+}
+
+/**
+ * Update the manually adjusted crosshair position without ever overwriting
+ * `state.originalImagePx`.
+ */
+export function updateManualAlignmentState(
+  state: ManualAlignmentState,
+  adjustedImagePx: Point2DPx,
+  options?: {
+    isDragging?: boolean;
+    pointerId?: number | null;
+    pointerType?: string | null;
+    updatedAt?: string;
+  }
+): ManualAlignmentState {
+  const dx = adjustedImagePx.x - state.originalImagePx.x;
+  const dy = adjustedImagePx.y - state.originalImagePx.y;
+  return {
+    ...state,
+    originalImagePx: { ...state.originalImagePx },
+    adjustedImagePx: { x: adjustedImagePx.x, y: adjustedImagePx.y },
+    deltaImagePx: { dx, dy, distance: Math.hypot(dx, dy) },
+    isDragging: options?.isDragging ?? state.isDragging,
+    pointerId: options?.pointerId !== undefined ? options.pointerId : state.pointerId,
+    pointerType: options?.pointerType !== undefined ? options.pointerType : state.pointerType,
+    updatedAt: options?.updatedAt ?? new Date().toISOString(),
+  };
+}
+
+/**
+ * Pointer-capture-safe controller helper to test mouse/touch drag sequences
+ * consistently across UI and automated tests.
+ */
+export function handleCrosshairPointerDown(params: {
+  pointerId: number;
+  pointerType: string;
+  clientX: number;
+  clientY: number;
+  containerRect: { left: number; top: number; width: number; height: number };
+  imageW: number;
+  imageH: number;
+  targetId: ValidationTargetId;
+  predictedImagePx: Point2DPx;
+  existingManualState?: ManualAlignmentState | null;
+  grabRadiusCssPx?: number;
+  fitMode?: VideoFitMode;
+  setPointerCapture?: (pointerId: number) => void;
+  nowIso?: string;
+}):
+  | { grabbed: false }
+  | { grabbed: true; state: ManualAlignmentState; grabOffsetCssPx: Point2DPx } {
+  const fitMode = params.fitMode ?? 'contain';
+  const displayRect = computeVideoDisplayRect(
+    params.containerRect.width,
+    params.containerRect.height,
+    params.imageW,
+    params.imageH,
+    fitMode
+  );
+  const existing =
+    params.existingManualState && params.existingManualState.targetId === params.targetId
+      ? params.existingManualState
+      : null;
+  const currentCrosshairImagePx = existing ? existing.adjustedImagePx : params.predictedImagePx;
+  const crosshairCssPx = mapImagePointToDisplay(currentCrosshairImagePx, displayRect);
+  const pointerCssPx = {
+    x: params.clientX - params.containerRect.left,
+    y: params.clientY - params.containerRect.top,
+  };
+
+  if (
+    !isPointWithinCrosshairGrabRadius(
+      pointerCssPx,
+      crosshairCssPx,
+      params.grabRadiusCssPx ?? DEFAULT_CROSSHAIR_GRAB_RADIUS_CSS_PX
+    )
+  ) {
+    return { grabbed: false };
+  }
+
+  try {
+    params.setPointerCapture?.(params.pointerId);
+  } catch {
+    // Some browsers/synthetic events throw if pointer is not active for capture.
+  }
+
+  const grabOffsetCssPx: Point2DPx = {
+    x: pointerCssPx.x - crosshairCssPx.x,
+    y: pointerCssPx.y - crosshairCssPx.y,
+  };
+
+  const state = existing
+    ? updateManualAlignmentState(existing, existing.adjustedImagePx, {
+        isDragging: true,
+        pointerId: params.pointerId,
+        pointerType: params.pointerType,
+        updatedAt: params.nowIso,
+      })
+    : createManualAlignmentState(params.targetId, params.predictedImagePx, {
+        adjustedImagePx: params.predictedImagePx,
+        isDragging: true,
+        pointerId: params.pointerId,
+        pointerType: params.pointerType,
+        updatedAt: params.nowIso,
+      });
+
+  return { grabbed: true, state, grabOffsetCssPx };
+}
+
+/**
+ * Compute updated manual crosshair state during pointer move or release.
+ * Applies `grabOffsetCssPx` so grabbing slightly off-centre never jumps the crosshair.
+ */
+export function handleCrosshairPointerMove(params: {
+  state: ManualAlignmentState;
+  pointerId: number;
+  clientX: number;
+  clientY: number;
+  grabOffsetCssPx: Point2DPx;
+  containerRect: { left: number; top: number; width: number; height: number };
+  imageW: number;
+  imageH: number;
+  fitMode?: VideoFitMode;
+  isDragging?: boolean;
+  releasePointerCapture?: (pointerId: number) => void;
+  nowIso?: string;
+}): ManualAlignmentState | null {
+  if (!params.state.isDragging || params.state.pointerId !== params.pointerId) {
+    return null;
+  }
+
+  const mapped = mapClientPointToClampedImagePx(
+    params.clientX - params.grabOffsetCssPx.x,
+    params.clientY - params.grabOffsetCssPx.y,
+    params.containerRect,
+    params.imageW,
+    params.imageH,
+    params.fitMode ?? 'contain'
+  );
+  const nextIsDragging = params.isDragging ?? true;
+  if (!nextIsDragging) {
+    try {
+      params.releasePointerCapture?.(params.pointerId);
+    } catch {
+      // Safe no-op if pointer capture was already released.
+    }
+  }
+  const nextPoint = mapped.ok ? mapped.imagePx : params.state.adjustedImagePx;
+  return updateManualAlignmentState(params.state, nextPoint, {
+    isDragging: nextIsDragging,
+    pointerId: nextIsDragging ? params.pointerId : null,
+    updatedAt: params.nowIso,
+  });
+}
+
+/**
  * Convert DPR-scaled canvas backing-store coordinates (e.g., `canvas.width` space)
  * into native camera-image pixels.
  */
@@ -517,7 +807,14 @@ export function evaluateValidationTarget(
   drawingSurface: DrawingSurfaceGeometry,
   observedImagePx: Point2DPx,
   alignment: BoardAlignmentDiagnostics,
-  options?: { measuredAt?: string; retakeCount?: number }
+  options?: {
+    measuredAt?: string;
+    retakeCount?: number;
+    manualAdjustment?: {
+      originalCalculatedImagePx: Point2DPx;
+      manualAdjustedImagePx: Point2DPx;
+    } | null;
+  }
 ):
   | { ok: true; measurement: ValidationTargetMeasurement }
   | { ok: false; errorCode: 'NON_FINITE_TAP' | 'HOMOGRAPHY_INVALID' | 'TRANSFORM_FAILED'; message: string } {
@@ -581,6 +878,50 @@ export function evaluateValidationTarget(
     };
   }
 
+  const manual = options?.manualAdjustment;
+  let manuallyAdjusted = false;
+  let inputMethod: ValidationInputMethod = 'tap';
+  let originalCalculatedImagePx: Point2DPx | null = null;
+  let manualAdjustedImagePx: Point2DPx | null = null;
+  let manualAdjustmentDeltaPx: { dx: number; dy: number; distance: number } | null = null;
+  let manualAdjustmentDeltaMm: { dxMm: number; dyMm: number; distanceMm: number } | null = null;
+
+  if (
+    manual &&
+    isFinitePoint(manual.originalCalculatedImagePx) &&
+    isFinitePoint(manual.manualAdjustedImagePx)
+  ) {
+    manuallyAdjusted = true;
+    inputMethod = 'manual-drag';
+    originalCalculatedImagePx = {
+      x: manual.originalCalculatedImagePx.x,
+      y: manual.originalCalculatedImagePx.y,
+    };
+    manualAdjustedImagePx = {
+      x: manual.manualAdjustedImagePx.x,
+      y: manual.manualAdjustedImagePx.y,
+    };
+    const mdxPx = manualAdjustedImagePx.x - originalCalculatedImagePx.x;
+    const mdyPx = manualAdjustedImagePx.y - originalCalculatedImagePx.y;
+    manualAdjustmentDeltaPx = {
+      dx: mdxPx,
+      dy: mdyPx,
+      distance: Math.hypot(mdxPx, mdyPx),
+    };
+
+    const origBoard = transformPoint(alignment.imageToBoard, originalCalculatedImagePx);
+    const adjBoard = transformPoint(alignment.imageToBoard, manualAdjustedImagePx);
+    if (isFinitePoint(origBoard) && isFinitePoint(adjBoard)) {
+      const mdxMm = adjBoard.x - origBoard.x;
+      const mdyMm = adjBoard.y - origBoard.y;
+      manualAdjustmentDeltaMm = {
+        dxMm: mdxMm,
+        dyMm: mdyMm,
+        distanceMm: Math.hypot(mdxMm, mdyMm),
+      };
+    }
+  }
+
   return {
     ok: true,
     measurement: {
@@ -608,6 +949,12 @@ export function evaluateValidationTarget(
       mirrored: alignment.mirrored,
       measuredAt: options?.measuredAt ?? new Date().toISOString(),
       retakeCount: options?.retakeCount ?? 0,
+      manuallyAdjusted,
+      inputMethod,
+      originalCalculatedImagePx,
+      manualAdjustedImagePx,
+      manualAdjustmentDeltaPx,
+      manualAdjustmentDeltaMm,
     },
   };
 }
@@ -1325,6 +1672,11 @@ export function recordValidationTap(
     measuredAt?: string;
     /** Stage 2B.1.2 diagnostic-only pointer & geometry snapshot for this tap. */
     mappingDiagnostic?: CoordinateMappingDiagnostic | null;
+    /** Optional manual crosshair drag adjustment metadata (preserves original predicted position). */
+    manualAdjustment?: {
+      originalCalculatedImagePx: Point2DPx;
+      manualAdjustedImagePx: Point2DPx;
+    } | null;
   }
 ): ValidationTapResult {
   if (session.status === 'invalidated-board-moved') {
@@ -1411,6 +1763,7 @@ export function recordValidationTap(
     {
       measuredAt: options?.measuredAt,
       retakeCount: existing ? existing.retakeCount + 1 : 0,
+      manualAdjustment: options?.manualAdjustment,
     }
   );
 
@@ -1469,6 +1822,39 @@ export function recordValidationTap(
     measurement: measurementWithDiag,
     session: updatedSession,
   };
+}
+
+/**
+ * Record a confirmed manual crosshair alignment adjustment, preserving both the
+ * original automatically calculated target position and the adjusted position.
+ */
+export function confirmManualAlignment(
+  session: AlignmentValidationSession,
+  manualState: ManualAlignmentState,
+  alignment: BoardAlignmentDiagnostics | null,
+  options?: {
+    allowRetake?: boolean;
+    markerCentersPx?: Partial<Record<MarkerCornerId, Point2DPx>> | null;
+    movementThresholdMm?: number;
+    emergencyMovementThresholdPx?: number;
+    rotationThresholdDeg?: number;
+    measuredAt?: string;
+    mappingDiagnostic?: CoordinateMappingDiagnostic | null;
+  }
+): ValidationTapResult {
+  return recordValidationTap(
+    session,
+    manualState.targetId,
+    manualState.adjustedImagePx,
+    alignment,
+    {
+      ...options,
+      manualAdjustment: {
+        originalCalculatedImagePx: manualState.originalImagePx,
+        manualAdjustedImagePx: manualState.adjustedImagePx,
+      },
+    }
+  );
 }
 
 /**
@@ -1599,6 +1985,22 @@ export function buildAlignmentValidationReport(
         errorPx: m ? m.errorPx : null,
         retakeCount: m?.retakeCount ?? 0,
         measuredAt: m?.measuredAt ?? null,
+        manuallyAdjusted: m ? Boolean(m.manuallyAdjusted) : false,
+        inputMethod: m ? (m.inputMethod ?? 'tap') : null,
+        originalCalculatedImagePx: m?.originalCalculatedImagePx
+          ? { ...m.originalCalculatedImagePx }
+          : m
+          ? { ...m.predictedImagePx }
+          : null,
+        manualAdjustedImagePx: m?.manualAdjustedImagePx
+          ? { ...m.manualAdjustedImagePx }
+          : null,
+        manualAdjustmentDeltaPx: m?.manualAdjustmentDeltaPx
+          ? { ...m.manualAdjustmentDeltaPx }
+          : null,
+        manualAdjustmentDeltaMm: m?.manualAdjustmentDeltaMm
+          ? { ...m.manualAdjustmentDeltaMm }
+          : null,
       };
     }),
     coordinateConvention: {
